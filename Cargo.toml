@@ -25,6 +25,10 @@ alacritty_terminal = { opt-level = 3 }
 
 [profile.release]
 codegen-units = 1
-lto = true
+lto = "fat"
 opt-level = "s"
-strip = true
+# Smaller binary (no unwind tables). The crash hook in sshterm-core still writes
+# its report before the process aborts, but a panic in any worker thread or
+# tokio task now ends the whole app instead of just that task.
+panic = "abort"
+strip = "symbols"
