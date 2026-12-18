@@ -1,7 +1,7 @@
-//! Shared GPUI window icon, sourced from the same asset used by the Tauri bundle.
+//! Shared GPUI window icon, sourced from this crate's bundled icon asset.
 use std::sync::{Arc, OnceLock};
 
-const ICON_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/icon.png");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 static ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
 
