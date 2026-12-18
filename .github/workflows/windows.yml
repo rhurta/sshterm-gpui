@@ -1,12 +1,12 @@
-name: Windows validation and portable build
+name: GPUI Windows validation and build
 
 on:
   push:
     branches:
       - main
-      - gpui-rewrite
       - "feature/**"
       - "fix/**"
+      - "chore/**"
   pull_request:
   workflow_dispatch:
 
@@ -14,79 +14,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-build-${{ github.ref }}
+  group: gpui-windows-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   validate-and-build:
-    name: Validate and build Windows x64
-    runs-on: windows-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Set up stable Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-          components: rustfmt
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Check frontend types and Svelte
-        run: npm run check
-
-      - name: Test split-tree helpers
-        run: npm run test:split-tree
-
-      - name: Test broadcast target resolution
-        run: npm run test:broadcast-targets
-
-      - name: Test theme palettes
-        run: npm run test:theme
-
-      - name: Test scripts library tree helpers
-        run: npm run test:scripts-tree
-
-      - name: Build frontend
-        run: npm run build
-
-      # The repository currently contains pre-existing rustfmt drift across
-      # multiple Rust modules. Normalize the CI checkout before enforcing the
-      # formatter check so unrelated formatting churn is not committed.
-      - name: Normalize Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all
-
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-
-      - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-
-      - name: Build portable Windows executable
-        run: npm run tauri -- build --no-bundle
-
-      - name: Upload sshterm.exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: sshterm-windows-x64
-          path: src-tauri/target/release/sshterm.exe
-          if-no-files-found: error
-          retention-days: 30
-
-  validate-and-build-gpui:
     name: Validate and build GPUI Windows x64
     runs-on: windows-latest
     steps:
@@ -97,19 +29,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: rustfmt
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Rust workspace
+      - name: Build GPUI release
         run: cargo build --workspace --locked --release
 
-      - name: Upload GPUI release executable
+      - name: Upload GPUI executable
         uses: actions/upload-artifact@v4
         with:
           name: sshterm-gpui-windows-x64
