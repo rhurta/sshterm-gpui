@@ -7,7 +7,6 @@
 //!
 //! Parsing runs on the tokio runtime (`spawn_blocking`), never the UI thread.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
@@ -501,7 +500,3 @@ fn explain(code: &str) -> String {
         other => i18n::tr_with("import.error.other", "code", other),
     }
 }
-
-// Keep the `Rc` import used by nothing else from warning during refactors.
-#[allow(dead_code)]
-fn _assert_state_shared(_: &Rc<()>) {}

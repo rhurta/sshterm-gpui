@@ -11,6 +11,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 #[cfg(any(target_os = "linux", windows))]
 mod app_icon;
 mod appearance;
+mod assets;
 mod connection_dialog;
 mod connection_tree;
 mod console;
@@ -73,7 +74,7 @@ fn main() {
     let rt_handle = rt.handle().clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             crate::i18n::init();

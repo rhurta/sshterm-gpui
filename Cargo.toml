@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/sshterm-core", "crates/sshterm-gpui", "crates/sshterm-terminal"]
-exclude = ["crates/gpui-terminal"]
 
 [workspace.package]
 version = "0.1.0"

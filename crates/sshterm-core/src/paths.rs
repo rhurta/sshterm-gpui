@@ -150,18 +150,12 @@ pub fn resolve_config_path(path: &Path) -> PathBuf {
     }
 }
 
-#[allow(dead_code)]
 pub fn logs_dir() -> PathBuf {
     app_dir().join("logs")
 }
 
-#[allow(dead_code)]
 pub fn highlight_dir() -> PathBuf {
     config_dir().join("highlight")
-}
-
-pub fn webview_data_dir() -> PathBuf {
-    config_dir().join("webview-data")
 }
 
 /// M2: first `bin/ssh.exe` next to the exe (portability), then the OpenSSH
