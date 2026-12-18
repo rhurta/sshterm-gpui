@@ -1,8 +1,9 @@
 # GPUI rewrite — implementation notes
 
-Status of the Rust + GPUI port of SSH Terminal Manager (the Tauri 2 + Svelte 5
-app remains in `src/`, `src-tauri/` and is untouched). Everything described
-here lives in the Cargo workspace at the repo root.
+This repository contains the native Rust + GPUI implementation only. The former
+Tauri 2 + Svelte 5 application is maintained separately in
+[rhurta/sshterm](https://github.com/rhurta/sshterm). Everything described here
+lives in the Cargo workspace at the repository root.
 
 - **M1** (workspace shell, vault lock screen, local terminals, tabs, themes,
   command console) — done, verified interactively.
@@ -20,8 +21,8 @@ here lives in the Cargo workspace at the repo root.
   sorted into Language / Appearance / Terminal / Keyboard / Behavior /
   Diagnostics with separator lines, standard gpui-kit controls and outlined
   buttons. Windows close-to-tray behavior and tray restore/exit are implemented
-  and manually verified. Remaining settings gaps and other Tauri differences
-  are in the [Tauri parity checklist](./gpui-tauri-parity-checklist.md).
+  and manually verified. Remaining migration and feature-parity notes are in the
+  [GPUI parity checklist](./gpui-tauri-parity-checklist.md).
 
 Run it:
 
@@ -48,7 +49,7 @@ console, are not run by this job.
 | `crates/sshterm-terminal` | GPUI terminal view vendored from kivutar/zzy, with a pluggable I/O backend instead of a hardcoded local PTY. |
 | `crates/sshterm-gpui` | The app: workspace, connections tree, connection dialog, terminal panels, command console, lock screen, theme bridge. |
 
-`src-tauri` and `crates/gpui-terminal` are excluded from the workspace.
+`crates/gpui-terminal` is a legacy crate excluded from the workspace.
 
 ### sshterm-core modules
 
@@ -434,7 +435,7 @@ Local modifications to vendored code are listed in the
   and the main window restores its last size/position/maximized state, clamped to
   a connected display. The separate-password scripts-library unlock path is
   live-verified too.
-- See the [Tauri parity checklist](./gpui-tauri-parity-checklist.md) for the
-  complete pending list and agreed implementation order.
+- See the [GPUI parity checklist](./gpui-tauri-parity-checklist.md) for the
+  migration reference and agreed implementation order.
 - The old Svelte app's docs (`docs/*.md`, `.agents/skills/sshterm-ui-design`)
   describe the Tauri stack; this file is the reference for the GPUI port.
