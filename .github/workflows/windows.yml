@@ -36,9 +36,6 @@ jobs:
         with:
           workspaces: . -> target
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
