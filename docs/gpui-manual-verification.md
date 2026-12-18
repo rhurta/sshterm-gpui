@@ -118,8 +118,8 @@ Native geometry persistence is in scope (requested 2026-12) and implemented:
 
 ## 7. Full parity walk and interaction checks
 
-- [ ] Walk `gpui-tauri-parity-checklist.md` against the current Tauri UI;
-      remove intentionally out-of-scope rows.
+- [ ] Walk `gpui-tauri-parity-checklist.md` against the documented migration
+      baseline; remove intentionally out-of-scope rows.
 - [ ] Keyboard-only: tab order, Enter/Esc in dialogs, shortcuts, focus returns
       to the terminal after a dialog closes.
 - [ ] Errors: locked vault during import/export/tunnel start, bad import path,

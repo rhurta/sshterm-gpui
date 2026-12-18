@@ -12,6 +12,5 @@ gpui-prototype
 /target
 /.impeccable/*
 /.agents/skills/impeccable/*
-/.github/*
 PRODUCT.md
 *pandacode*
