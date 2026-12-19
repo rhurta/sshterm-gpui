@@ -168,9 +168,11 @@ pub fn open(
                     .on_key_down(move |event: &KeyDownEvent, window, cx| {
                         settings_escape(event, window, cx, &search_for_footer)
                     })
-                    .child(DialogFooter::new().child(DialogClose::new().trigger(
-                        |button| button.outline().small().label(i18n::tr("settings.close")),
-                    ))),
+                    .child(
+                        DialogFooter::new().child(DialogClose::new().trigger(|button| {
+                            button.outline().small().label(i18n::tr("settings.close"))
+                        })),
+                    ),
             )
             .child(
                 v_flex()
@@ -633,16 +635,13 @@ fn settings_body(state: &Rc<RefCell<DialogState>>, cx: &mut App) -> AnyElement {
                             .text_color(cx.theme().muted_foreground),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().w(px(120.)).child(
-                                    Input::new(&scrollback)
-                                        .small()
-                                        .text_size(px(theme::text::CONTROL)),
-                                ),
+                        h_flex().gap_2().items_center().child(
+                            div().w(px(120.)).child(
+                                Input::new(&scrollback)
+                                    .small()
+                                    .text_size(px(theme::text::CONTROL)),
                             ),
+                        ),
                     )
                     .child(hint(i18n::tr("settings.terminal.scrollback_hint"), cx))
                     .into_any_element(),
@@ -863,7 +862,11 @@ fn opacity_row(state: &Rc<RefCell<DialogState>>, terminal: bool, cx: &App) -> An
         .child(
             h_flex()
                 .justify_between()
-                .child(div().text_size(px(theme::text::CONTROL)).child(label.clone()))
+                .child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .child(label.clone()),
+                )
                 .child(
                     div()
                         .text_size(px(theme::text::CONTROL))
@@ -890,15 +893,9 @@ fn background_row(state: &Rc<RefCell<DialogState>>, cx: &App) -> AnyElement {
         .child(
             h_flex()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Input::new(&state.borrow().background)
-                                .text_size(px(theme::text::CONTROL)),
-                        ),
-                )
+                .child(div().flex_1().min_w_0().child(
+                    Input::new(&state.borrow().background).text_size(px(theme::text::CONTROL)),
+                ))
                 .child(
                     Button::new("settings-background-apply")
                         .ghost()

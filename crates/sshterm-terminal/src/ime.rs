@@ -94,9 +94,18 @@ impl TypedCopies {
 
 /// Register `view` as the focused window's text-input handler. Must be called
 /// during paint (see `Window::handle_input`).
-pub(crate) fn attach(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+pub(crate) fn attach(
+    view: &Entity<TerminalView>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let focus_handle = view.read(cx).focus_handle(cx);
-    window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view.clone()), cx);
+    window.handle_input(
+        &focus_handle,
+        ElementInputHandler::new(bounds, view.clone()),
+        cx,
+    );
 }
 
 impl TerminalView {
@@ -123,7 +132,12 @@ impl EntityInputHandler for TerminalView {
         adjusted_range.replace(start..end);
         // `get` instead of indexing: a range that does not fall on a character
         // boundary must not panic the UI thread.
-        Some(self.ime_mirror.get(start..end).unwrap_or_default().to_string())
+        Some(
+            self.ime_mirror
+                .get(start..end)
+                .unwrap_or_default()
+                .to_string(),
+        )
     }
 
     fn selected_text_range(
@@ -134,10 +148,17 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<UTF16Selection> {
         // The caret sits at the end of the mirror.
         let end = self.ime_mirror.len();
-        Some(UTF16Selection { range: end..end, reversed: false })
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
         self.ime_marked.then_some(0..0)
     }
 
@@ -208,7 +229,10 @@ impl EntityInputHandler for TerminalView {
         let position = self.ime_cursor_position(element_bounds, cx);
         Some(Bounds::new(
             position,
-            gpui_kit::size(gpui_kit::px(self.cell_width), gpui_kit::px(self.cell_height)),
+            gpui_kit::size(
+                gpui_kit::px(self.cell_width),
+                gpui_kit::px(self.cell_height),
+            ),
         ))
     }
 
@@ -239,9 +263,8 @@ impl TerminalView {
         let len = self.ime_mirror.len();
         let start = range.as_ref().map_or(len, |r| r.start.min(len));
         let end = range.as_ref().map_or(len, |r| r.end.clamp(start, len));
-        let is_typed_copy = range.is_none()
-            && !composing
-            && self.typed_copies.take(text, Instant::now());
+        let is_typed_copy =
+            range.is_none() && !composing && self.typed_copies.take(text, Instant::now());
         let action = classify_commit(range.is_some(), composing, is_typed_copy);
         // Only printable ASCII is mirrored (see `record_typed`): a non-ASCII
         // character would make byte offsets differ from the UTF-16 offsets the
@@ -330,8 +353,8 @@ fn classify_commit(has_range: bool, composing: bool, is_typed_copy: bool) -> Com
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_commit, preedit_cells, record_typed, CommitAction, TypedCopies, COPY_WINDOW,
-        MAX_MIRROR,
+        COPY_WINDOW, CommitAction, MAX_MIRROR, TypedCopies, classify_commit, preedit_cells,
+        record_typed,
     };
     use std::time::Instant;
 

@@ -39,7 +39,10 @@ pub struct TransportError {
 
 impl TransportError {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Self { code, detail: detail.into() }
+        Self {
+            code,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -81,10 +84,18 @@ impl JumpHost {
 /// Credentials and user-controlled text are never interpolated into a shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortForward {
-    Local { bind: String, destination: String },
-    Remote { bind: String, destination: String },
+    Local {
+        bind: String,
+        destination: String,
+    },
+    Remote {
+        bind: String,
+        destination: String,
+    },
     /// Dynamic SOCKS proxy (`-D`): listens locally, no fixed destination.
-    Dynamic { bind: String },
+    Dynamic {
+        bind: String,
+    },
 }
 
 impl PortForward {
@@ -131,8 +142,15 @@ pub struct SshConfig {
 #[async_trait]
 pub trait Transport: Send {
     async fn open(&mut self, cfg: &SshConfig, size: PtySize) -> Result<(), TransportError>;
-    async fn open_local(&mut self, _cfg: &LocalShellConfig, _size: PtySize) -> Result<(), TransportError> {
-        Err(TransportError::new("local_shell_unsupported", "local shells are not supported by this transport"))
+    async fn open_local(
+        &mut self,
+        _cfg: &LocalShellConfig,
+        _size: PtySize,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::new(
+            "local_shell_unsupported",
+            "local shells are not supported by this transport",
+        ))
     }
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError>;
     async fn resize(&mut self, size: PtySize) -> Result<(), TransportError>;

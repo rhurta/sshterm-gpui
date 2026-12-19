@@ -68,7 +68,10 @@ fn default_version() -> u32 {
 
 impl Default for ScriptsData {
     fn default() -> Self {
-        Self { version: SCRIPTS_VERSION, tree: Vec::new() }
+        Self {
+            version: SCRIPTS_VERSION,
+            tree: Vec::new(),
+        }
     }
 }
 
@@ -76,8 +79,18 @@ impl Default for ScriptsData {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScriptSummary {
-    Folder { id: String, name: String, children: Vec<ScriptSummary> },
-    Script { id: String, name: String, updated_at: u64, size: usize, favorite: bool },
+    Folder {
+        id: String,
+        name: String,
+        children: Vec<ScriptSummary>,
+    },
+    Script {
+        id: String,
+        name: String,
+        updated_at: u64,
+        size: usize,
+        favorite: bool,
+    },
 }
 
 /// One script with its body and the folder it lives in (`None` = top level).
@@ -131,7 +144,10 @@ pub fn new_id() -> String {
 /// Trims and validates a folder or script name.
 pub fn validate_name(name: &str) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
         return Err(ScriptError::InvalidName);
     }
     Ok(name.to_string())
@@ -156,8 +172,13 @@ fn find<'a>(nodes: &'a [ScriptNode], id: &str) -> Option<&'a ScriptNode> {
 }
 
 /// Children list of a folder (`None` = top level).
-fn list_mut<'a>(nodes: &'a mut Vec<ScriptNode>, parent: Option<&str>) -> Result<&'a mut Vec<ScriptNode>> {
-    let Some(parent) = parent else { return Ok(nodes) };
+fn list_mut<'a>(
+    nodes: &'a mut Vec<ScriptNode>,
+    parent: Option<&str>,
+) -> Result<&'a mut Vec<ScriptNode>> {
+    let Some(parent) = parent else {
+        return Ok(nodes);
+    };
     for node in nodes.iter_mut() {
         match node {
             ScriptNode::Folder { id, children, .. } => {
@@ -195,7 +216,12 @@ fn parent_of(nodes: &[ScriptNode], id: &str, parent: Option<&str>) -> Option<Opt
         if node.id() == id {
             return Some(parent.map(str::to_string));
         }
-        if let ScriptNode::Folder { id: folder_id, children, .. } = node {
+        if let ScriptNode::Folder {
+            id: folder_id,
+            children,
+            ..
+        } = node
+        {
             if let Some(found) = parent_of(children, id, Some(folder_id)) {
                 return Some(found);
             }
@@ -205,12 +231,15 @@ fn parent_of(nodes: &[ScriptNode], id: &str, parent: Option<&str>) -> Option<Opt
 }
 
 fn name_taken(list: &[ScriptNode], name: &str, except: Option<&str>) -> bool {
-    list.iter().any(|node| Some(node.id()) != except && same_name(node.name(), name))
+    list.iter()
+        .any(|node| Some(node.id()) != except && same_name(node.name(), name))
 }
 
 fn contains_id(node: &ScriptNode, id: &str) -> bool {
     match node {
-        ScriptNode::Folder { children, .. } => children.iter().any(|child| child.id() == id || contains_id(child, id)),
+        ScriptNode::Folder { children, .. } => children
+            .iter()
+            .any(|child| child.id() == id || contains_id(child, id)),
         ScriptNode::Script { .. } => false,
     }
 }
@@ -221,10 +250,18 @@ impl ScriptsData {
             nodes
                 .iter()
                 .map(|node| match node {
-                    ScriptNode::Folder { id, name, children } => {
-                        ScriptSummary::Folder { id: id.clone(), name: name.clone(), children: convert(children) }
-                    }
-                    ScriptNode::Script { id, name, body, updated_at, favorite } => ScriptSummary::Script {
+                    ScriptNode::Folder { id, name, children } => ScriptSummary::Folder {
+                        id: id.clone(),
+                        name: name.clone(),
+                        children: convert(children),
+                    },
+                    ScriptNode::Script {
+                        id,
+                        name,
+                        body,
+                        updated_at,
+                        favorite,
+                    } => ScriptSummary::Script {
                         id: id.clone(),
                         name: name.clone(),
                         updated_at: *updated_at,
@@ -239,7 +276,13 @@ impl ScriptsData {
 
     pub fn get(&self, id: &str) -> Result<ScriptDetail> {
         match find(&self.tree, id) {
-            Some(ScriptNode::Script { id, name, body, favorite, .. }) => Ok(ScriptDetail {
+            Some(ScriptNode::Script {
+                id,
+                name,
+                body,
+                favorite,
+                ..
+            }) => Ok(ScriptDetail {
                 id: id.clone(),
                 name: name.clone(),
                 body: body.clone(),
@@ -257,7 +300,11 @@ impl ScriptsData {
             return Err(ScriptError::NameExists);
         }
         let id = new_id();
-        list.push(ScriptNode::Folder { id: id.clone(), name, children: Vec::new() });
+        list.push(ScriptNode::Folder {
+            id: id.clone(),
+            name,
+            children: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -293,7 +340,13 @@ impl ScriptsData {
                     return Err(ScriptError::NameExists);
                 }
                 let mut node = take(&mut self.tree, id).ok_or(ScriptError::NotFound)?;
-                if let ScriptNode::Script { body: old_body, updated_at, favorite: mark, .. } = &mut node {
+                if let ScriptNode::Script {
+                    body: old_body,
+                    updated_at,
+                    favorite: mark,
+                    ..
+                } = &mut node
+                {
                     *old_body = body.to_string();
                     *updated_at = now;
                     if let Some(flag) = favorite {
@@ -308,7 +361,13 @@ impl ScriptsData {
                 let list = list_mut(&mut self.tree, parent)?;
                 if let Some(existing) = list.iter_mut().find(|node| same_name(node.name(), &name)) {
                     return match existing {
-                        ScriptNode::Script { id, body: old_body, updated_at, favorite: mark, .. } if overwrite => {
+                        ScriptNode::Script {
+                            id,
+                            body: old_body,
+                            updated_at,
+                            favorite: mark,
+                            ..
+                        } if overwrite => {
                             *old_body = body.to_string();
                             *updated_at = now;
                             if let Some(flag) = favorite {
@@ -336,7 +395,11 @@ impl ScriptsData {
         fn walk(nodes: &mut [ScriptNode], id: &str, flag: bool) -> bool {
             for node in nodes {
                 match node {
-                    ScriptNode::Script { id: script_id, favorite, .. } if script_id == id => {
+                    ScriptNode::Script {
+                        id: script_id,
+                        favorite,
+                        ..
+                    } if script_id == id => {
                         *favorite = flag;
                         return true;
                     }
@@ -350,7 +413,11 @@ impl ScriptsData {
             }
             false
         }
-        if walk(&mut self.tree, id, favorite) { Ok(()) } else { Err(ScriptError::NotFound) }
+        if walk(&mut self.tree, id, favorite) {
+            Ok(())
+        } else {
+            Err(ScriptError::NotFound)
+        }
     }
 
     /// Favorite scripts sorted by name (case-insensitive), with their folder path.
@@ -363,8 +430,17 @@ impl ScriptsData {
                         walk(children, path, out);
                         path.pop();
                     }
-                    ScriptNode::Script { id, name, favorite: true, .. } => {
-                        out.push(FavoriteScript { id: id.clone(), name: name.clone(), folder_path: path.join(" / ") });
+                    ScriptNode::Script {
+                        id,
+                        name,
+                        favorite: true,
+                        ..
+                    } => {
+                        out.push(FavoriteScript {
+                            id: id.clone(),
+                            name: name.clone(),
+                            folder_path: path.join(" / "),
+                        });
                     }
                     ScriptNode::Script { .. } => {}
                 }
@@ -372,7 +448,12 @@ impl ScriptsData {
         }
         let mut out = Vec::new();
         walk(&self.tree, &mut Vec::new(), &mut out);
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 
@@ -383,7 +464,10 @@ impl ScriptsData {
         if name_taken(list, &name, Some(id)) {
             return Err(ScriptError::NameExists);
         }
-        list.iter_mut().find(|node| node.id() == id).ok_or(ScriptError::NotFound)?.set_name(name);
+        list.iter_mut()
+            .find(|node| node.id() == id)
+            .ok_or(ScriptError::NotFound)?
+            .set_name(name);
         Ok(())
     }
 
@@ -406,7 +490,9 @@ impl ScriptsData {
 
     /// Deletes a script, or a folder with everything in it.
     pub fn delete(&mut self, id: &str) -> Result<()> {
-        take(&mut self.tree, id).map(drop).ok_or(ScriptError::NotFound)
+        take(&mut self.tree, id)
+            .map(drop)
+            .ok_or(ScriptError::NotFound)
     }
 
     /// IDs of the scripts whose name or body contains the text (case-insensitive).
@@ -421,7 +507,9 @@ impl ScriptsData {
                 match node {
                     ScriptNode::Folder { children, .. } => walk(children, query, found),
                     ScriptNode::Script { id, name, body, .. } => {
-                        if name.to_lowercase().contains(query) || body.to_lowercase().contains(query) {
+                        if name.to_lowercase().contains(query)
+                            || body.to_lowercase().contains(query)
+                        {
                             found.push(id.clone());
                         }
                     }
@@ -441,7 +529,17 @@ mod tests {
         let mut data = ScriptsData::default();
         let ops = data.create_folder(None, "Ops").unwrap();
         let net = data.create_folder(Some(&ops), "Network").unwrap();
-        let script = data.save_script(None, Some(&net), "Check routes", "ip route\nip -6 route", false, 10, None).unwrap();
+        let script = data
+            .save_script(
+                None,
+                Some(&net),
+                "Check routes",
+                "ip route\nip -6 route",
+                false,
+                10,
+                None,
+            )
+            .unwrap();
         (data, ops, net, script)
     }
 
@@ -449,7 +547,10 @@ mod tests {
     fn names_are_trimmed_and_validated() {
         assert_eq!(validate_name("  a b  ").unwrap(), "a b");
         assert_eq!(validate_name("   "), Err(ScriptError::InvalidName));
-        assert_eq!(validate_name(&"x".repeat(101)), Err(ScriptError::InvalidName));
+        assert_eq!(
+            validate_name(&"x".repeat(101)),
+            Err(ScriptError::InvalidName)
+        );
         assert_eq!(validate_name("bad\nname"), Err(ScriptError::InvalidName));
         assert!(validate_name(&"x".repeat(100)).is_ok());
     }
@@ -461,46 +562,98 @@ mod tests {
         assert_eq!(detail.name, "Check routes");
         assert_eq!(detail.body, "ip route\nip -6 route");
         assert_eq!(detail.folder_id.as_deref(), Some(net.as_str()));
-        let top = data.save_script(None, None, "Top", "x", false, 1, None).unwrap();
+        let top = data
+            .save_script(None, None, "Top", "x", false, 1, None)
+            .unwrap();
         assert_eq!(data.get(&top).unwrap().folder_id, None);
     }
 
     #[test]
     fn same_name_needs_overwrite_and_keeps_the_id() {
         let (mut data, _ops, net, script) = sample();
-        assert_eq!(data.save_script(None, Some(&net), "check ROUTES", "new", false, 20, None), Err(ScriptError::NameExists));
-        let again = data.save_script(None, Some(&net), "check ROUTES", "new", true, 20, None).unwrap();
+        assert_eq!(
+            data.save_script(None, Some(&net), "check ROUTES", "new", false, 20, None),
+            Err(ScriptError::NameExists)
+        );
+        let again = data
+            .save_script(None, Some(&net), "check ROUTES", "new", true, 20, None)
+            .unwrap();
         assert_eq!(again, script);
         assert_eq!(data.get(&script).unwrap().body, "new");
         // a folder with that name is never overwritten
         data.create_folder(Some(&net), "Sub").unwrap();
-        assert_eq!(data.save_script(None, Some(&net), "sub", "x", true, 1, None), Err(ScriptError::NameExists));
+        assert_eq!(
+            data.save_script(None, Some(&net), "sub", "x", true, 1, None),
+            Err(ScriptError::NameExists)
+        );
     }
 
     #[test]
     fn updating_by_id_can_rename_and_move() {
         let (mut data, ops, _net, script) = sample();
-        let id = data.save_script(Some(&script), Some(&ops), "Routes v2", "ip r", false, 30, None).unwrap();
+        let id = data
+            .save_script(
+                Some(&script),
+                Some(&ops),
+                "Routes v2",
+                "ip r",
+                false,
+                30,
+                None,
+            )
+            .unwrap();
         assert_eq!(id, script);
         let detail = data.get(&script).unwrap();
-        assert_eq!((detail.name.as_str(), detail.body.as_str()), ("Routes v2", "ip r"));
+        assert_eq!(
+            (detail.name.as_str(), detail.body.as_str()),
+            ("Routes v2", "ip r")
+        );
         assert_eq!(detail.folder_id.as_deref(), Some(ops.as_str()));
         // collision at the destination leaves everything untouched
-        data.save_script(None, None, "Taken", "x", false, 1, None).unwrap();
-        assert_eq!(data.save_script(Some(&script), None, "taken", "y", false, 40, None), Err(ScriptError::NameExists));
+        data.save_script(None, None, "Taken", "x", false, 1, None)
+            .unwrap();
+        assert_eq!(
+            data.save_script(Some(&script), None, "taken", "y", false, 40, None),
+            Err(ScriptError::NameExists)
+        );
         assert_eq!(data.get(&script).unwrap().body, "ip r");
-        assert_eq!(data.save_script(Some("nope"), None, "n", "b", false, 1, None), Err(ScriptError::NotFound));
+        assert_eq!(
+            data.save_script(Some("nope"), None, "n", "b", false, 1, None),
+            Err(ScriptError::NotFound)
+        );
     }
 
     #[test]
     fn size_limit_and_bad_parents() {
         let mut data = ScriptsData::default();
         let big = "a".repeat(MAX_SCRIPT_BYTES + 1);
-        assert_eq!(data.save_script(None, None, "big", &big, false, 1, None), Err(ScriptError::TooLarge));
-        assert!(data.save_script(None, None, "ok", &"a".repeat(MAX_SCRIPT_BYTES), false, 1, None).is_ok());
-        assert_eq!(data.save_script(None, Some("missing"), "n", "b", false, 1, None), Err(ScriptError::NotFound));
-        let script = data.save_script(None, None, "s", "b", false, 1, None).unwrap();
-        assert_eq!(data.create_folder(Some(&script), "inside"), Err(ScriptError::NotFolder));
+        assert_eq!(
+            data.save_script(None, None, "big", &big, false, 1, None),
+            Err(ScriptError::TooLarge)
+        );
+        assert!(
+            data.save_script(
+                None,
+                None,
+                "ok",
+                &"a".repeat(MAX_SCRIPT_BYTES),
+                false,
+                1,
+                None
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            data.save_script(None, Some("missing"), "n", "b", false, 1, None),
+            Err(ScriptError::NotFound)
+        );
+        let script = data
+            .save_script(None, None, "s", "b", false, 1, None)
+            .unwrap();
+        assert_eq!(
+            data.create_folder(Some(&script), "inside"),
+            Err(ScriptError::NotFolder)
+        );
     }
 
     #[test]
@@ -513,7 +666,10 @@ mod tests {
         assert_eq!(data.move_node(&ops, Some(&net)), Err(ScriptError::Cycle));
         assert_eq!(data.move_node(&ops, Some(&ops)), Err(ScriptError::Cycle));
         data.move_node(&script, Some(&other)).unwrap();
-        assert_eq!(data.get(&script).unwrap().folder_id.as_deref(), Some(other.as_str()));
+        assert_eq!(
+            data.get(&script).unwrap().folder_id.as_deref(),
+            Some(other.as_str())
+        );
         data.move_node(&script, None).unwrap();
         assert_eq!(data.get(&script).unwrap().folder_id, None);
     }
@@ -530,7 +686,9 @@ mod tests {
     #[test]
     fn search_matches_names_and_bodies_case_insensitively() {
         let (mut data, _ops, _net, script) = sample();
-        let other = data.save_script(None, None, "Reboot host", "sudo REBOOT", false, 1, None).unwrap();
+        let other = data
+            .save_script(None, None, "Reboot host", "sudo REBOOT", false, 1, None)
+            .unwrap();
         assert_eq!(data.search("ROUTE"), vec![script.clone()]);
         assert_eq!(data.search("reboot"), vec![other]);
         assert!(data.search("   ").is_empty());
@@ -540,22 +698,38 @@ mod tests {
     #[test]
     fn favorites_are_marked_listed_with_paths_and_survive_updates() {
         let (mut data, ops, _net, script) = sample();
-        let top = data.save_script(None, None, "alpha", "echo a", false, 1, Some(true)).unwrap();
+        let top = data
+            .save_script(None, None, "alpha", "echo a", false, 1, Some(true))
+            .unwrap();
         assert_eq!(data.favorites().len(), 1);
         data.set_favorite(&script, true).unwrap();
         let favorites = data.favorites();
         assert_eq!(
-            favorites.iter().map(|f| (f.name.as_str(), f.folder_path.as_str())).collect::<Vec<_>>(),
+            favorites
+                .iter()
+                .map(|f| (f.name.as_str(), f.folder_path.as_str()))
+                .collect::<Vec<_>>(),
             vec![("alpha", ""), ("Check routes", "Ops / Network")]
         );
         assert!(data.get(&script).unwrap().favorite);
         // updating without a flag keeps the mark; an explicit flag changes it
-        data.save_script(Some(&script), Some(&ops), "Routes", "ip r", false, 2, None).unwrap();
+        data.save_script(Some(&script), Some(&ops), "Routes", "ip r", false, 2, None)
+            .unwrap();
         assert!(data.get(&script).unwrap().favorite);
-        data.save_script(Some(&script), Some(&ops), "Routes", "ip r", false, 3, Some(false)).unwrap();
+        data.save_script(
+            Some(&script),
+            Some(&ops),
+            "Routes",
+            "ip r",
+            false,
+            3,
+            Some(false),
+        )
+        .unwrap();
         assert!(!data.get(&script).unwrap().favorite);
         // overwriting by name follows the same rule
-        data.save_script(None, None, "ALPHA", "echo b", true, 4, None).unwrap();
+        data.save_script(None, None, "ALPHA", "echo b", true, 4, None)
+            .unwrap();
         assert!(data.get(&top).unwrap().favorite);
         data.set_favorite(&top, false).unwrap();
         assert!(data.favorites().is_empty());
@@ -581,7 +755,8 @@ mod tests {
         let json = serde_json::to_string(&data.summaries()).unwrap();
         assert!(!json.contains("ip route"));
         assert!(json.contains("\"size\":"));
-        let restored: ScriptsData = serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
+        let restored: ScriptsData =
+            serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
         assert_eq!(restored, data);
         let empty: ScriptsData = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, ScriptsData::default());

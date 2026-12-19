@@ -11,17 +11,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::carousel::{
-    Carousel, CarouselContent, CarouselItem, CarouselState,
-};
+use gpui_kit::component::carousel::{Carousel, CarouselContent, CarouselItem, CarouselState};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    div, px, relative, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Bounds, Pixels, StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window,
+    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyBinding, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, relative,
 };
 use sshterm_core::script_store::{self, ScriptsState};
 use sshterm_core::session::SessionManager;
@@ -170,7 +168,9 @@ struct PendingSend {
 pub fn line_at(draft: &str, cursor: usize) -> &str {
     let cursor = cursor.min(draft.len());
     let start = draft[..cursor].rfind(['\n', '\r']).map_or(0, |ix| ix + 1);
-    let end = draft[cursor..].find(['\n', '\r']).map_or(draft.len(), |ix| cursor + ix);
+    let end = draft[cursor..]
+        .find(['\n', '\r'])
+        .map_or(draft.len(), |ix| cursor + ix);
     &draft[start..end]
 }
 
@@ -228,9 +228,8 @@ impl ConsolePanel {
         rt: tokio::runtime::Handle,
         confirm_multi: bool,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(i18n::tr("console.placeholder"))
-        });
+        let editor = cx
+            .new(|cx| TextareaState::new(window, cx).placeholder(i18n::tr("console.placeholder")));
         // The input's own `shift-enter` binding inserts a newline before any
         // event reaches us. Shadowing it inside the console keeps the draft
         // untouched, like the original console's preventDefault.
@@ -264,10 +263,10 @@ impl ConsolePanel {
             sending: false,
             _subscriptions: Vec::new(),
         };
-        this._subscriptions.push(cx.subscribe(
-            &editor,
-            |this, _, event: &InputEvent, cx| this.on_input_event(event, cx),
-        ));
+        this._subscriptions
+            .push(cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                this.on_input_event(event, cx)
+            }));
         this
     }
 
@@ -280,8 +279,11 @@ impl ConsolePanel {
     }
 
     pub fn min_height(&self) -> f32 {
-        110. + if self.favorites.is_empty() { 0. } else { FAVORITES_HEIGHT }
-            + if self.pending.is_some() { 36. } else { 0. }
+        110. + if self.favorites.is_empty() {
+            0.
+        } else {
+            FAVORITES_HEIGHT
+        } + if self.pending.is_some() { 36. } else { 0. }
             + if self.pending_load.is_some() { 36. } else { 0. }
     }
 
@@ -292,7 +294,10 @@ impl ConsolePanel {
     fn on_input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
         // Ctrl+Enter never inserts a newline; while a confirmation is up it
         // accepts it instead of queueing a second send.
-        if let InputEvent::PressEnter { secondary: true, .. } = event {
+        if let InputEvent::PressEnter {
+            secondary: true, ..
+        } = event
+        {
             if self.pending.is_some() {
                 self.confirm_pending(cx);
             } else {
@@ -386,7 +391,10 @@ impl ConsolePanel {
             } else {
                 i18n::tr_with("console.status.confirm_lines", "count", lines).into()
             };
-            self.pending = Some(PendingSend { text, targets: resolution.targets });
+            self.pending = Some(PendingSend {
+                text,
+                targets: resolution.targets,
+            });
             self.refresh_layout(cx);
             cx.notify();
         } else {
@@ -424,14 +432,10 @@ impl ConsolePanel {
                     this.status = i18n::tr_with("console.status.sent", "count", sent).into();
                 } else {
                     this.status_error = true;
-                    this.status = i18n::tr_with(
-                        "console.status.sent_failed",
-                        "sent",
-                        sent,
-                    )
-                    .replace("%{failed}", &errors.len().to_string())
-                    .replace("%{errors}", &errors.join("; "))
-                    .into();
+                    this.status = i18n::tr_with("console.status.sent_failed", "sent", sent)
+                        .replace("%{failed}", &errors.len().to_string())
+                        .replace("%{errors}", &errors.join("; "))
+                        .into();
                 }
                 cx.notify();
             });
@@ -496,7 +500,10 @@ impl ConsolePanel {
         self.editor.update(cx, |editor, cx| {
             let current = editor.value().to_string();
             let text = if how == LoadHow::Append && !current.is_empty() {
-                format!("{current}{}{body}", if current.ends_with('\n') { "" } else { "\n" })
+                format!(
+                    "{current}{}{body}",
+                    if current.ends_with('\n') { "" } else { "\n" }
+                )
             } else {
                 body
             };
@@ -504,7 +511,10 @@ impl ConsolePanel {
         });
         // Appending mixes sources, so it keeps the previous link when there was one.
         if how == LoadHow::Replace || self.loaded.is_none() {
-            self.loaded = Some(LoadedScript { id, name: name.clone() });
+            self.loaded = Some(LoadedScript {
+                id,
+                name: name.clone(),
+            });
         }
         self.pending_load = None;
         self.pending = None;
@@ -535,7 +545,8 @@ impl ConsolePanel {
     }
 
     fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.loaded = None;
         if self.pending_load.take().is_some() {
             self.refresh_layout(cx);
@@ -580,8 +591,11 @@ impl Render for ConsolePanel {
             &self.selected,
             self.include_protected,
         );
-        let target_ids: HashSet<String> =
-            resolution.targets.iter().map(|s| s.session_id.clone()).collect();
+        let target_ids: HashSet<String> = resolution
+            .targets
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
         let target_count = resolution.targets.len();
         let has_protected = sessions.iter().any(|s| s.protected && s.connected);
         let can_send = !self.sending && !target_ids.is_empty();
@@ -708,9 +722,17 @@ impl Render for ConsolePanel {
             }
             row = row
                 .child(
-                    Icon::new(if checked { IconName::Check } else { IconName::SquareTerminal })
-                        .size(px(theme::ICON_ROW))
-                        .text_color(if checked { theme.accent } else { theme.muted_foreground }),
+                    Icon::new(if checked {
+                        IconName::Check
+                    } else {
+                        IconName::SquareTerminal
+                    })
+                    .size(px(theme::ICON_ROW))
+                    .text_color(if checked {
+                        theme.accent
+                    } else {
+                        theme.muted_foreground
+                    }),
                 )
                 .child(
                     div()
@@ -823,7 +845,11 @@ impl Render for ConsolePanel {
             });
 
         if let Some(pending) = &self.pending {
-            let lines = pending.text.trim_end_matches(['\n', '\r']).split('\n').count();
+            let lines = pending
+                .text
+                .trim_end_matches(['\n', '\r'])
+                .split('\n')
+                .count();
             let targets = pending.targets.len();
             let message = if targets > 1 {
                 i18n::tr_with("console.confirm.broadcast", "lines", lines)
@@ -831,52 +857,53 @@ impl Render for ConsolePanel {
             } else {
                 i18n::tr_with("console.confirm.send", "lines", lines).replace(
                     "%{name}",
-                    pending.targets.first().map(|t| t.name.as_str()).unwrap_or(
-                        &i18n::tr("console.confirm.session"),
-                    ),
+                    pending
+                        .targets
+                        .first()
+                        .map(|t| t.name.as_str())
+                        .unwrap_or(&i18n::tr("console.confirm.session")),
                 )
             };
-            right = right
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .bg(theme.warning.opacity(0.12))
-                        .border_t_1()
-                        .border_color(theme.warning)
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(theme::ICON_ROW))
-                                .text_color(theme.warning),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(theme::text::CONTROL))
-                                .text_color(theme.warning)
-                                .child(message),
-                        )
-                        .child(
-                            Button::new("console-confirm")
-                                .primary()
-                                .small()
-                                .label(i18n::tr("console.send"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("console-cancel")
-                                .ghost()
-                                .small()
-                                .label(i18n::tr("console.cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_pending(cx);
-                                })),
-                        ),
-                );
+            right = right.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(theme.warning.opacity(0.12))
+                    .border_t_1()
+                    .border_color(theme.warning)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(theme::ICON_ROW))
+                            .text_color(theme.warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::text::CONTROL))
+                            .text_color(theme.warning)
+                            .child(message),
+                    )
+                    .child(
+                        Button::new("console-confirm")
+                            .primary()
+                            .small()
+                            .label(i18n::tr("console.send"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_pending(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("console-cancel")
+                            .ghost()
+                            .small()
+                            .label(i18n::tr("console.cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_pending(cx);
+                            })),
+                    ),
+            );
         }
 
         if let Some(pending) = &self.pending_load {
@@ -1018,23 +1045,26 @@ impl Render for ConsolePanel {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .on_children_prepainted(cx.processor(|this, bounds: Vec<Bounds<Pixels>>, _, cx| {
-                                    let Some(viewport) = bounds.first() else {
-                                        return;
-                                    };
-                                    let width = f32::from(viewport.size.width);
-                                    let (visible_count, item_basis) =
-                                        favorites_layout(width, this.favorites.len());
-                                    if (this.favorites_viewport_width - width).abs() > 0.5
-                                        || this.favorites_visible_count != visible_count
-                                        || (this.favorites_item_basis - item_basis).abs() > 0.001
-                                    {
-                                        this.favorites_viewport_width = width;
-                                        this.favorites_visible_count = visible_count;
-                                        this.favorites_item_basis = item_basis;
-                                        cx.notify();
-                                    }
-                                }))
+                                .on_children_prepainted(cx.processor(
+                                    |this, bounds: Vec<Bounds<Pixels>>, _, cx| {
+                                        let Some(viewport) = bounds.first() else {
+                                            return;
+                                        };
+                                        let width = f32::from(viewport.size.width);
+                                        let (visible_count, item_basis) =
+                                            favorites_layout(width, this.favorites.len());
+                                        if (this.favorites_viewport_width - width).abs() > 0.5
+                                            || this.favorites_visible_count != visible_count
+                                            || (this.favorites_item_basis - item_basis).abs()
+                                                > 0.001
+                                        {
+                                            this.favorites_viewport_width = width;
+                                            this.favorites_visible_count = visible_count;
+                                            this.favorites_item_basis = item_basis;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     CarouselContent::new(&self.favorites_carousel)
                                         .w_full()
@@ -1080,7 +1110,11 @@ mod tests {
     }
 
     fn ids(resolution: &TargetResolution) -> Vec<&str> {
-        resolution.targets.iter().map(|s| s.session_id.as_str()).collect()
+        resolution
+            .targets
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect()
     }
 
     #[test]
@@ -1104,8 +1138,13 @@ mod tests {
     #[test]
     fn active_mode_targets_only_the_active_connected_session() {
         let sessions = vec![session("a", true, false), session("b", true, true)];
-        let resolution =
-            resolve_targets(&sessions, Some("b"), TargetMode::Active, &HashSet::new(), false);
+        let resolution = resolve_targets(
+            &sessions,
+            Some("b"),
+            TargetMode::Active,
+            &HashSet::new(),
+            false,
+        );
         assert_eq!(ids(&resolution), vec!["b"]);
         assert_eq!(resolution.excluded_protected, 0);
         let none = resolve_targets(&sessions, None, TargetMode::Active, &HashSet::new(), true);
@@ -1135,8 +1174,7 @@ mod tests {
             session("b", true, false),
         ];
         let selected: HashSet<String> = ["a".to_string(), "missing".to_string()].into();
-        let resolution =
-            resolve_targets(&sessions, None, TargetMode::Selected, &selected, false);
+        let resolution = resolve_targets(&sessions, None, TargetMode::Selected, &selected, false);
         assert_eq!(ids(&resolution), vec!["a"]);
     }
 

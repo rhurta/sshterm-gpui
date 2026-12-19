@@ -18,10 +18,10 @@
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
     Key, XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 use zeroize::Zeroizing;
 
 use super::error::VaultError;
@@ -45,7 +45,11 @@ pub struct KdfParams {
 
 impl Default for KdfParams {
     fn default() -> Self {
-        Self { memory_kib: 64 * 1024, iterations: 3, lanes: 1 }
+        Self {
+            memory_kib: 64 * 1024,
+            iterations: 3,
+            lanes: 1,
+        }
     }
 }
 
@@ -56,7 +60,11 @@ impl KdfParams {
             && (1..=20).contains(&self.iterations)
             && self.memory_kib >= 8 * self.lanes
             && self.memory_kib <= 1_048_576; // 1 GiB
-        if ok { Ok(()) } else { Err(VaultError::InvalidParams) }
+        if ok {
+            Ok(())
+        } else {
+            Err(VaultError::InvalidParams)
+        }
     }
 }
 
@@ -112,7 +120,11 @@ pub fn parse_header(file: &[u8]) -> Result<Header, VaultError> {
     let u32_at = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap());
     let mut salt = [0u8; SALT_LEN];
     salt.copy_from_slice(&file[17..33]);
-    let params = KdfParams { memory_kib: u32_at(5), iterations: u32_at(9), lanes: u32_at(13) };
+    let params = KdfParams {
+        memory_kib: u32_at(5),
+        iterations: u32_at(9),
+        lanes: u32_at(13),
+    };
     params.validate()?;
     Ok(Header { params, salt })
 }
@@ -126,7 +138,13 @@ pub fn seal(
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = random_bytes::<NONCE_LEN>();
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: header })
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: header,
+            },
+        )
         .map_err(|_| VaultError::Crypto("encryption failed".into()))?;
     let mut out = Vec::with_capacity(HEADER_LEN + NONCE_LEN + ct.len());
     out.extend_from_slice(header);
@@ -145,7 +163,13 @@ pub fn open(key: &[u8; KEY_LEN], file: &[u8]) -> Result<Zeroizing<Vec<u8>>, Vaul
     let ct = &file[HEADER_LEN + NONCE_LEN..];
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
     cipher
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: header })
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: header,
+            },
+        )
         .map(Zeroizing::new)
         .map_err(|_| VaultError::WrongPasswordOrCorrupt)
 }

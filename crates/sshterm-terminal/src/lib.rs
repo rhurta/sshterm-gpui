@@ -23,7 +23,10 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Direction, Line, Point as AlacPoint, Side},
     sync::FairMutex,
-    term::{ClipboardType, Config, Term, TermMode, search::{RegexIter, RegexSearch}},
+    term::{
+        ClipboardType, Config, Term, TermMode,
+        search::{RegexIter, RegexSearch},
+    },
     vte::ansi,
 };
 pub use backend::{OutputSink, TerminalIo};
@@ -31,11 +34,11 @@ use backend::{PlainTextCapture, ShellIntegrationUpdate};
 pub use colors::{theme_background, theme_border, theme_foreground};
 pub use context::ProcessContext;
 use futures::{StreamExt, channel::mpsc};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     Hsla, Rgba, SharedString, Subscription, Task, TextRun, Window, font, px,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
 pub use render::DEFAULT_FONT_SIZE;
 pub use settings::{AppSettings, BoldText, ScrollbarVisibility};
 use sshterm_core::logger::{DebugEvent, append_debug_event, debug_logging_on};
@@ -288,7 +291,6 @@ pub struct TerminalBell;
 
 impl EventEmitter<TerminalBell> for TerminalView {}
 
-
 /// Current working directory reported by shell integration (OSC 7).
 #[derive(Clone, Debug)]
 pub struct TerminalWorkingDirectoryChanged {
@@ -349,9 +351,9 @@ fn count_search_matches(
 
     for found in RegexIter::new(start, end, Direction::Right, term, regex) {
         count += 1;
-        if active_match.is_some_and(|active| {
-            active.start() == found.start() && active.end() == found.end()
-        }) {
+        if active_match
+            .is_some_and(|active| active.start() == found.start() && active.end() == found.end())
+        {
             active_index = Some(count);
         }
     }
@@ -431,7 +433,11 @@ impl TerminalView {
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     view.navigate_search(
-                        if *shift { Direction::Left } else { Direction::Right },
+                        if *shift {
+                            Direction::Left
+                        } else {
+                            Direction::Right
+                        },
                         window,
                         cx,
                     );
@@ -439,7 +445,11 @@ impl TerminalView {
                 InputEvent::Focus | InputEvent::Blur => {
                     if debug_logging_on() {
                         let _ = append_debug_event(DebugEvent::SearchInputFocus {
-                            source: if matches!(event, InputEvent::Focus) { "focus-event" } else { "blur-event" },
+                            source: if matches!(event, InputEvent::Focus) {
+                                "focus-event"
+                            } else {
+                                "blur-event"
+                            },
                             search_focused: state.read(cx).focus_handle(cx).is_focused(window),
                             terminal_focused: view.focus_handle.is_focused(window),
                         });
@@ -471,9 +481,7 @@ impl TerminalView {
             proxy.clone(),
         )));
         let font_size: f32 = settings.font_size;
-        let mode_cache = Arc::new(std::sync::atomic::AtomicU32::new(
-            term.lock().mode().bits(),
-        ));
+        let mode_cache = Arc::new(std::sync::atomic::AtomicU32::new(term.lock().mode().bits()));
         let modify_other_keys_cache = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let shell_updates = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
 
@@ -635,9 +643,12 @@ impl TerminalView {
             }
             // New output was parsed into the `Term`.
             Event::Wakeup => {
-                self.wakeup_pending.store(false, std::sync::atomic::Ordering::Release);
+                self.wakeup_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
                 let updates = {
-                    let mut pending = self.shell_updates.lock()
+                    let mut pending = self
+                        .shell_updates
+                        .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     std::mem::take(&mut *pending)
                 };
@@ -652,8 +663,11 @@ impl TerminalView {
                     }
                 }
                 self.cursor_visible = true;
-                let text = self.log_capture.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()).drain(false);
+                let text = self
+                    .log_capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(false);
                 if !text.is_empty() {
                     if let Some(io) = &self.io {
                         io.log_text(&text);
@@ -663,8 +677,11 @@ impl TerminalView {
             }
             // The shell exited (the PTY thread has stopped).
             Event::Exit => {
-                let text = self.log_capture.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()).drain(true);
+                let text = self
+                    .log_capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(true);
                 if let Some(io) = &self.io {
                     io.finish_log(&text);
                 }
@@ -760,8 +777,7 @@ impl TerminalView {
                             .await;
                         let alive = view.update(cx, |view, cx| {
                             let terminal_requests_blink = view.term.lock().cursor_style().blinking;
-                            if terminal_requests_blink && view.window_active && view.is_visible
-                            {
+                            if terminal_requests_blink && view.window_active && view.is_visible {
                                 view.cursor_visible = !view.cursor_visible;
                                 cx.notify();
                             }
@@ -793,7 +809,9 @@ impl TerminalView {
 
     fn update_cell_metrics(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let scale_factor = window.scale_factor();
-        if self.cell_metrics_measured && (self.cell_scale_factor - scale_factor).abs() < f32::EPSILON {
+        if self.cell_metrics_measured
+            && (self.cell_scale_factor - scale_factor).abs() < f32::EPSILON
+        {
             return;
         }
         self.cell_scale_factor = scale_factor;
@@ -934,9 +952,7 @@ impl TerminalView {
 
     /// Read the latest parser-published terminal modes without taking the Term lock.
     pub(crate) fn cached_mode(&self) -> TermMode {
-        TermMode::from_bits_truncate(
-            self.mode_cache.load(std::sync::atomic::Ordering::Acquire),
-        )
+        TermMode::from_bits_truncate(self.mode_cache.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Attach session I/O after construction (the tab exists before the
@@ -1041,8 +1057,14 @@ impl TerminalView {
         let height: f32 = bounds.size.height.into();
 
         // Reserve the scrollbar strip so its overlay never hides the final text column.
-        let scrollbar_width = if self.settings.scrollbar == ScrollbarVisibility::Never { 0.0 } else { 10.0 };
-        let cols = ((width - scrollbar_width).max(0.0) / self.cell_width).floor().max(1.0) as usize;
+        let scrollbar_width = if self.settings.scrollbar == ScrollbarVisibility::Never {
+            0.0
+        } else {
+            10.0
+        };
+        let cols = ((width - scrollbar_width).max(0.0) / self.cell_width)
+            .floor()
+            .max(1.0) as usize;
         let rows = (height / self.cell_height).floor().max(1.0) as usize;
 
         // Diagnostics only need a fresh terminal snapshot when layout or
@@ -1272,7 +1294,9 @@ impl TerminalView {
 
         let query = self.search_query.clone();
         self.search_debounce_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE_DURATION).await;
+            cx.background_executor()
+                .timer(SEARCH_DEBOUNCE_DURATION)
+                .await;
             let _ = view.update(cx, |view, cx| {
                 if view.search_query == query {
                     view.apply_search_query(Direction::Right, cx);
@@ -1330,20 +1354,18 @@ impl TerminalView {
             self.find_search_match(direction, cx);
         }
         // Keep keyboard search shortcuts available after clicking a control.
-        self.search_input.update(cx, |state, cx| state.focus(window, cx));
+        self.search_input
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// Switch literal/regex mode and rerun the query. Alt+R is handled by the
     /// search-focused key route; clicking the button keeps the input focused too.
-    pub(crate) fn toggle_search_regex_mode(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_search_regex_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_regex_mode = !self.search_regex_mode;
         self.search_debounce_task.take();
         self.apply_search_query(Direction::Right, cx);
-        self.search_input.update(cx, |state, cx| state.focus(window, cx));
+        self.search_input
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// Open the scrollback search UI and focus its input. Shared by Ctrl+F
@@ -1373,11 +1395,7 @@ impl TerminalView {
     }
 
     /// Find the next or previous match, wrapping through the retained scrollback.
-    pub(crate) fn find_search_match(
-        &mut self,
-        direction: Direction,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn find_search_match(&mut self, direction: Direction, cx: &mut Context<Self>) {
         let previous_index = self.search_match_index;
         let previous_count = self.search_match_count;
         let Some(regex) = self.search_regex.as_mut() else {
@@ -1387,7 +1405,8 @@ impl TerminalView {
         let (origin, columns, screen_lines, history, display_offset) = {
             let grid = term.grid();
             (
-                self.search_origin.unwrap_or_else(|| term.renderable_content().cursor.point),
+                self.search_origin
+                    .unwrap_or_else(|| term.renderable_content().cursor.point),
                 grid.columns(),
                 grid.screen_lines(),
                 grid.total_lines().saturating_sub(grid.screen_lines()),
@@ -1403,7 +1422,11 @@ impl TerminalView {
             return;
         }
 
-        let side = if direction == Direction::Right { Side::Right } else { Side::Left };
+        let side = if direction == Direction::Right {
+            Side::Right
+        } else {
+            Side::Left
+        };
         let found = term.search_next(regex, origin, direction, side, None);
         if let Some(found) = found {
             let (start, end) = if (found.start().line.0, found.start().column.0)
@@ -1413,7 +1436,11 @@ impl TerminalView {
             } else {
                 (*found.end(), *found.start())
             };
-            let mut next_origin = if direction == Direction::Right { end } else { start };
+            let mut next_origin = if direction == Direction::Right {
+                end
+            } else {
+                start
+            };
             if direction == Direction::Right {
                 if next_origin.column.0 + 1 < columns {
                     next_origin.column = Column(next_origin.column.0 + 1);
@@ -1457,7 +1484,8 @@ impl TerminalView {
                     });
                 }
             } else if let Some(mut count_regex) = self.search_regex.clone() {
-                let (count, index) = count_search_matches(&term, &mut count_regex, self.search_match.as_ref());
+                let (count, index) =
+                    count_search_matches(&term, &mut count_regex, self.search_match.as_ref());
                 self.search_match_count = Some(count);
                 self.search_match_index = index;
             }
@@ -1499,11 +1527,7 @@ impl TerminalView {
 
     /// Applies a connection's custom default foreground/background. ANSI colors
     /// and program-driven OSC colors remain untouched.
-    pub fn set_terminal_colors(
-        &mut self,
-        colors: Option<(Rgba, Rgba)>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_terminal_colors(&mut self, colors: Option<(Rgba, Rgba)>, cx: &mut Context<Self>) {
         self.custom_colors = colors;
         self.render_cache_invalidated = true;
         cx.notify();
@@ -1565,7 +1589,11 @@ fn dimensions_changed(previous: (usize, usize), current: (usize, usize)) -> bool
 
 /// Strip terminal control characters and bound titles before they reach tabs.
 fn sanitize_program_title(title: &str) -> String {
-    title.chars().filter(|ch| !ch.is_control()).take(256).collect()
+    title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect()
 }
 
 fn cursor_shape_from_settings(settings: &AppSettings) -> ansi::CursorShape {
@@ -1631,10 +1659,18 @@ mod tests {
     #[test]
     fn cursor_blink_setting_controls_the_default_cursor_style() {
         let mut settings = AppSettings::default();
-        assert!(config_from_settings(&settings).default_cursor_style.blinking);
+        assert!(
+            config_from_settings(&settings)
+                .default_cursor_style
+                .blinking
+        );
 
         settings.cursor_blink = false;
-        assert!(!config_from_settings(&settings).default_cursor_style.blinking);
+        assert!(
+            !config_from_settings(&settings)
+                .default_cursor_style
+                .blinking
+        );
     }
 
     #[test]
@@ -1679,7 +1715,7 @@ mod tests {
 
     #[test]
     fn answers_foreground_and_background_queries_with_both_terminators() {
-        use crate::colors::{rgba_hex, palette_for};
+        use crate::colors::{palette_for, rgba_hex};
 
         for (query, terminator) in [
             (b"\x1b]10;?\x07".as_slice(), "\x07"),
@@ -1705,7 +1741,11 @@ mod tests {
                     .rgb_for_slot(index),
             );
 
-            let expected_prefix = if foreground { "\x1b]10;rgb:" } else { "\x1b]11;rgb:" };
+            let expected_prefix = if foreground {
+                "\x1b]10;rgb:"
+            } else {
+                "\x1b]11;rgb:"
+            };
             assert!(reply.starts_with(expected_prefix), "{reply:?}");
             assert!(reply.ends_with(terminator), "{reply:?}");
             let color = if foreground {
@@ -1720,7 +1760,10 @@ mod tests {
                 channel(color.g),
                 channel(color.b)
             );
-            assert!(reply.starts_with(&expected), "{reply:?} should start with {expected}");
+            assert!(
+                reply.starts_with(&expected),
+                "{reply:?} should start with {expected}"
+            );
         }
     }
 
@@ -1734,11 +1777,18 @@ mod tests {
         );
         let fg = crate::colors::rgba_hex(0x123456ff);
         let bg = crate::colors::rgba_hex(0xabcdefFF);
-        let palette = render::session_palette(term.colors(), ThemeChoice::Dracula, Some((fg, bg)), 0.0);
+        let palette =
+            render::session_palette(term.colors(), ThemeChoice::Dracula, Some((fg, bg)), 0.0);
         let reported_fg = palette.rgb_for_slot(ansi::NamedColor::Foreground as usize);
         let reported_bg = palette.rgb_for_slot(ansi::NamedColor::Background as usize);
-        assert_eq!((reported_fg.r, reported_fg.g, reported_fg.b), (0x12, 0x34, 0x56));
-        assert_eq!((reported_bg.r, reported_bg.g, reported_bg.b), (0xab, 0xcd, 0xef));
+        assert_eq!(
+            (reported_fg.r, reported_fg.g, reported_fg.b),
+            (0x12, 0x34, 0x56)
+        );
+        assert_eq!(
+            (reported_bg.r, reported_bg.g, reported_bg.b),
+            (0xab, 0xcd, 0xef)
+        );
     }
 
     #[test]
@@ -1752,12 +1802,18 @@ mod tests {
             &SimpleDimensions::new(10, 4),
             TerminalEventProxy { tx },
         );
-        ansi::Processor::<ansi::StdSyncHandler>::new()
-            .advance(&mut term, b"\x1b]11;#102030\x07");
-        let custom = (crate::colors::rgba_hex(0x123456ff), crate::colors::rgba_hex(0xabcdefFF));
-        let palette = render::session_palette(term.colors(), ThemeChoice::Dracula, Some(custom), 0.0);
+        ansi::Processor::<ansi::StdSyncHandler>::new().advance(&mut term, b"\x1b]11;#102030\x07");
+        let custom = (
+            crate::colors::rgba_hex(0x123456ff),
+            crate::colors::rgba_hex(0xabcdefFF),
+        );
+        let palette =
+            render::session_palette(term.colors(), ThemeChoice::Dracula, Some(custom), 0.0);
         let reported_bg = palette.rgb_for_slot(ansi::NamedColor::Background as usize);
-        assert_eq!((reported_bg.r, reported_bg.g, reported_bg.b), (0x10, 0x20, 0x30));
+        assert_eq!(
+            (reported_bg.r, reported_bg.g, reported_bg.b),
+            (0x10, 0x20, 0x30)
+        );
 
         // Without either, the theme answers like before.
         let (tx, _rx) = mpsc::unbounded();

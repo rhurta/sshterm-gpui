@@ -120,7 +120,8 @@ impl TerminalPanel {
 
     /// Open scrollback search for this panel.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view.update(cx, |view, cx| view.open_search(window, cx));
+        self.view
+            .update(cx, |view, cx| view.open_search(window, cx));
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -153,7 +154,9 @@ impl TerminalPanel {
 
     /// Controls whether remote OSC 52 clipboard writes are allowed.
     pub fn set_allow_remote_clipboard(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.view.update(cx, |view, cx| view.set_remote_clipboard_enabled(enabled, cx));
+        self.view.update(cx, |view, cx| {
+            view.set_remote_clipboard_enabled(enabled, cx)
+        });
     }
 
     /// Applies a connection's saved terminal fg/bg overrides.
@@ -260,8 +263,7 @@ impl BasePanel for TerminalPanel {
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // Dock removal does not deliver set_active(false).
-        self.view
-            .update(cx, |view, cx| view.set_visible(false, cx));
+        self.view.update(cx, |view, cx| view.set_visible(false, cx));
     }
 }
 

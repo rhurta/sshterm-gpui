@@ -13,8 +13,8 @@ use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line, Point as AlacPoint},
     term::{
-        cell::{Flags, Hyperlink},
         Term,
+        cell::{Flags, Hyperlink},
     },
 };
 use gpui_kit::{ClipboardItem, Context, Pixels, Point};
@@ -80,14 +80,23 @@ fn token_at<T>(term: &Term<T>, point: AlacPoint) -> Option<String> {
         }
     }
     let is_boundary = |ch: char| {
-        ch.is_whitespace() || matches!(ch, '\'' | '"' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')' | ',' | ';' | '|')
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')' | ',' | ';' | '|'
+            )
     };
     let mut start = point.column.0;
     let mut end = point.column.0;
-    while start > 0 && !is_boundary(chars[start - 1]) { start -= 1; }
-    while end + 1 < chars.len() && !is_boundary(chars[end + 1]) { end += 1; }
+    while start > 0 && !is_boundary(chars[start - 1]) {
+        start -= 1;
+    }
+    while end + 1 < chars.len() && !is_boundary(chars[end + 1]) {
+        end += 1;
+    }
     let token: String = chars[start..=end].iter().collect();
-    let token = token.trim_matches(|ch: char| matches!(ch, '<' | '>' | '[' | ']' | '{' | '}' | '"' | '\''));
+    let token =
+        token.trim_matches(|ch: char| matches!(ch, '<' | '>' | '[' | ']' | '{' | '}' | '"' | '\''));
     let token = token.trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '!' | '?'));
     (!token.is_empty() && !token.chars().any(char::is_control)).then(|| token.to_string())
 }
@@ -95,7 +104,10 @@ fn token_at<T>(term: &Term<T>, point: AlacPoint) -> Option<String> {
 /// Detect an ordinary HTTP(S) URL (including www-hosts) under the pointer.
 pub(crate) fn ordinary_url_at<T>(term: &Term<T>, point: AlacPoint) -> Option<String> {
     let token = token_at(term, point)?;
-    let candidate = if token.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www.")) {
+    let candidate = if token
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
         format!("https://{token}")
     } else {
         token
@@ -106,8 +118,10 @@ pub(crate) fn ordinary_url_at<T>(term: &Term<T>, point: AlacPoint) -> Option<Str
 /// Whether a pointer token is a filesystem path (as opposed to an HTTP URL).
 pub(crate) fn remote_path_at_str(token: &str) -> bool {
     let token = token.as_bytes();
-    let unix = token.starts_with(b"/") || token.starts_with(b"~/")
-        || token.starts_with(b"./") || token.starts_with(b"../");
+    let unix = token.starts_with(b"/")
+        || token.starts_with(b"~/")
+        || token.starts_with(b"./")
+        || token.starts_with(b"../");
     let drive = token.len() >= 3
         && token[0].is_ascii_alphabetic()
         && token[1] == b':'
@@ -191,7 +205,11 @@ impl TerminalView {
     }
 
     /// `pointer_token_at` for a caller that already holds the terminal's lock.
-    pub(crate) fn pointer_token_locked<T>(&self, term: &Term<T>, position: Point<Pixels>) -> Option<String> {
+    pub(crate) fn pointer_token_locked<T>(
+        &self,
+        term: &Term<T>,
+        position: Point<Pixels>,
+    ) -> Option<String> {
         let grid = term.grid();
         let (cell, _) = self.cell_in(position, grid.columns(), grid.screen_lines())?;
         let point = viewport_to_grid(cell, grid.display_offset());
@@ -344,26 +362,59 @@ mod tests {
     #[test]
     fn detects_plain_urls_and_www_hosts_under_the_pointer() {
         let mut term = term(80, 3);
-        feed(&mut term, b"See https://example.com/a?b=c, and www.example.org!");
+        feed(
+            &mut term,
+            b"See https://example.com/a?b=c, and www.example.org!",
+        );
         let url_point = AlacPoint::new(Line(0), Column(10));
         let www_point = AlacPoint::new(Line(0), Column(39));
-        assert_eq!(ordinary_url_at(&term, url_point).as_deref(), Some("https://example.com/a?b=c"));
-        assert_eq!(ordinary_url_at(&term, www_point).as_deref(), Some("https://www.example.org/"));
-        assert_eq!(ordinary_url_at(&term, AlacPoint::new(Line(0), Column(0))), None);
+        assert_eq!(
+            ordinary_url_at(&term, url_point).as_deref(),
+            Some("https://example.com/a?b=c")
+        );
+        assert_eq!(
+            ordinary_url_at(&term, www_point).as_deref(),
+            Some("https://www.example.org/")
+        );
+        assert_eq!(
+            ordinary_url_at(&term, AlacPoint::new(Line(0), Column(0))),
+            None
+        );
     }
 
     #[test]
     fn detects_unix_and_windows_paths_but_not_url_tokens() {
         let mut term = term(60, 3);
-        feed(&mut term, b"/var/log/syslog C:\\Users\\alice\\file.txt https://example.com");
-        assert_eq!(remote_path_at(&term, AlacPoint::new(Line(0), Column(4))).as_deref(), Some("/var/log/syslog"));
-        assert_eq!(remote_path_at(&term, AlacPoint::new(Line(0), Column(23))).as_deref(), Some("C:\\Users\\alice\\file.txt"));
-        assert_eq!(remote_path_at(&term, AlacPoint::new(Line(0), Column(48))), None);
+        feed(
+            &mut term,
+            b"/var/log/syslog C:\\Users\\alice\\file.txt https://example.com",
+        );
+        assert_eq!(
+            remote_path_at(&term, AlacPoint::new(Line(0), Column(4))).as_deref(),
+            Some("/var/log/syslog")
+        );
+        assert_eq!(
+            remote_path_at(&term, AlacPoint::new(Line(0), Column(23))).as_deref(),
+            Some("C:\\Users\\alice\\file.txt")
+        );
+        assert_eq!(
+            remote_path_at(&term, AlacPoint::new(Line(0), Column(48))),
+            None
+        );
     }
 
     #[test]
     fn classifies_path_tokens_for_the_hover_preview() {
-        for path in ["/var/log/syslog", "~/notes.txt", "./build.sh", "../src", "C:\\Users\\alice", "d:/repo", "\\\\server\\share", "//wsl/host/tmp"] {
+        for path in [
+            "/var/log/syslog",
+            "~/notes.txt",
+            "./build.sh",
+            "../src",
+            "C:\\Users\\alice",
+            "d:/repo",
+            "\\\\server\\share",
+            "//wsl/host/tmp",
+        ] {
             assert!(remote_path_at_str(path), "{path} should be a path");
         }
         for not_path in ["https://example.com", "www.example.org", "plain", "cmd.exe"] {

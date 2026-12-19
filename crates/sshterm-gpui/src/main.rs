@@ -127,10 +127,7 @@ fn main() {
                         saved.window = geometry;
                         let _ = saved.save(&paths::config_path());
                     }
-                    if !saved
-                        .app_behavior
-                        .close_to_tray
-                    {
+                    if !saved.app_behavior.close_to_tray {
                         return true;
                     }
 

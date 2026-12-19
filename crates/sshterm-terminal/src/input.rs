@@ -5,14 +5,14 @@ use alacritty_terminal::{
     selection::{Selection, SelectionRange, SelectionType},
     term::TermMode,
 };
-use gpui_kit::component::{ActiveTheme, WindowExt as _};
 use gpui_kit::Focusable;
-use std::time::Duration;
+use gpui_kit::component::{ActiveTheme, WindowExt as _};
 use gpui_kit::{
     ClipboardItem, Context, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window,
 };
 use sshterm_core::logger::{DebugEvent, append_debug_event, debug_logging_on};
+use std::time::Duration;
 
 /// Record a key-down while native text input diagnostics are enabled. The
 /// strings are escaped by `Debug`, so control characters cannot break a line.
@@ -148,8 +148,18 @@ impl TerminalView {
             && !mods.alt
             && matches!(
                 keystroke.key.as_str(),
-                "enter" | "space" | "backspace" | "delete" | "escape" | "tab"
-                    | "left" | "right" | "up" | "down" | "home" | "end"
+                "enter"
+                    | "space"
+                    | "backspace"
+                    | "delete"
+                    | "escape"
+                    | "tab"
+                    | "left"
+                    | "right"
+                    | "up"
+                    | "down"
+                    | "home"
+                    | "end"
             )
         {
             cx.stop_propagation();
@@ -175,7 +185,8 @@ impl TerminalView {
                 (&self.settings.zoom_out_shortcut, -1.0),
                 (&self.settings.zoom_reset_shortcut, 0.0),
             ];
-            if let Some((_, steps)) = shortcuts.iter()
+            if let Some((_, steps)) = shortcuts
+                .iter()
                 .find(|(shortcut, _)| zoom_shortcut_matches(keystroke, shortcut))
             {
                 self.zoom(*steps, window, cx);
@@ -258,7 +269,9 @@ impl TerminalView {
         let mode = self.cached_mode();
         let app_cursor = mode.contains(TermMode::APP_CURSOR);
         let app_keypad = mode.contains(TermMode::APP_KEYPAD);
-        let modify_other_keys = self.modify_other_keys_cache.load(std::sync::atomic::Ordering::Acquire);
+        let modify_other_keys = self
+            .modify_other_keys_cache
+            .load(std::sync::atomic::Ordering::Acquire);
         if let Some(bytes) = keystroke_to_bytes_with_modify_other_keys(
             keystroke,
             app_cursor,
@@ -267,8 +280,14 @@ impl TerminalView {
             event.prefer_character_input,
             modify_other_keys,
         ) {
-            if debug_logging_on() && (mods.control || mods.alt) && keystroke.key.chars().count() == 1 {
-                let bytes_hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            if debug_logging_on()
+                && (mods.control || mods.alt)
+                && keystroke.key.chars().count() == 1
+            {
+                let bytes_hex = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
                 let _ = append_debug_event(DebugEvent::TerminalKeyEncoding {
                     key: keystroke.key.clone(),
                     control: mods.control,
@@ -349,10 +368,7 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         // Ctrl+click on a URL or path: act on mouse-up, so a Ctrl+drag that
         // selects text is not mistaken for a click (see `report_mouse_up`).
-        self.ctrl_click_position = event
-            .modifiers
-            .secondary(cx)
-            .then_some(event.position);
+        self.ctrl_click_position = event.modifiers.secondary(cx).then_some(event.position);
         if let Some((point, side)) = self.grid_point(event.position) {
             if debug_logging_on() {
                 if let (Some(bounds), Some((cell, _))) =
@@ -427,11 +443,7 @@ impl TerminalView {
 
     /// Scroll and extend the active selection at the last pointer position.
     /// Called by mouse-move events and by the drag auto-scroll timer.
-    fn update_selection_drag_at(
-        &mut self,
-        position: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
+    fn update_selection_drag_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some(bounds) = self.last_bounds {
             let y: f32 = (position.y - bounds.origin.y).into();
             let height: f32 = bounds.size.height.into();
@@ -470,9 +482,7 @@ impl TerminalView {
     ) {
         // Continue a scrollbar drag even after the pointer leaves the narrow
         // scrollbar strip; the terminal view remains the drag target.
-        if self.scrollbar_drag_grab.is_some()
-            && event.pressed_button == Some(MouseButton::Left)
-        {
+        if self.scrollbar_drag_grab.is_some() && event.pressed_button == Some(MouseButton::Left) {
             if let Some(bounds) = self.last_bounds {
                 let y: f32 = (event.position.y - bounds.origin.y).into();
                 self.set_scrollbar_from_y(y, cx);
@@ -526,7 +536,9 @@ impl TerminalView {
             if same_cell {
                 if let Some(url) = self.ordinary_url_at(event.position) {
                     let _ = sshterm_core::logger::append_debug_event(
-                        sshterm_core::logger::DebugEvent::TerminalLinkActivated { kind: "plain_url" },
+                        sshterm_core::logger::DebugEvent::TerminalLinkActivated {
+                            kind: "plain_url",
+                        },
                     );
                     cx.open_url(&url);
                     cx.stop_propagation();
@@ -784,7 +796,10 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// Lines a paste would send, counting the empty span after a trailing newline,
 /// like JavaScript's `text.split(/\r\n|\r|\n/).length` in the Tauri frontend.
 fn pasted_line_count(text: &str) -> usize {
-    text.replace("\r\n", "\n").replace('\r', "\n").split('\n').count()
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .count()
 }
 
 fn keystroke_to_bytes(
@@ -795,7 +810,12 @@ fn keystroke_to_bytes(
     prefer_character_input: bool,
 ) -> Option<Vec<u8>> {
     keystroke_to_bytes_with_modify_other_keys(
-        keystroke, app_cursor, app_keypad, mode, prefer_character_input, 0,
+        keystroke,
+        app_cursor,
+        app_keypad,
+        mode,
+        prefer_character_input,
+        0,
     )
 }
 
@@ -820,7 +840,9 @@ fn keystroke_to_bytes_with_modify_other_keys(
     if let Some(bytes) = kitty_key_bytes(keystroke, mode, prefer_character_input) {
         return Some(bytes);
     }
-    if let Some(bytes) = modify_other_keys_bytes(keystroke, modify_other_keys, prefer_character_input) {
+    if let Some(bytes) =
+        modify_other_keys_bytes(keystroke, modify_other_keys, prefer_character_input)
+    {
         return Some(bytes);
     }
     if keystroke.key == "tab" && mods.shift {
@@ -829,17 +851,11 @@ fn keystroke_to_bytes_with_modify_other_keys(
     // Windows reports AltGr as Ctrl+Alt and flags the keystroke as character
     // input. The layout's character has to reach the PTY verbatim: on a Spanish
     // layout Ctrl+Alt+2 is '@', not the NUL that Ctrl+2 encodes.
-    let altgr = prefer_character_input
-        && mods.control
-        && mods.alt
-        && keystroke.key_char.is_some();
+    let altgr = prefer_character_input && mods.control && mods.alt && keystroke.key_char.is_some();
 
-    if let Some(bytes) = special_key_bytes(
-        &keystroke.key,
-        modifier_param(mods),
-        app_cursor,
-        app_keypad,
-    ) {
+    if let Some(bytes) =
+        special_key_bytes(&keystroke.key, modifier_param(mods), app_cursor, app_keypad)
+    {
         return Some(bytes);
     }
 
@@ -922,10 +938,7 @@ fn kitty_key_bytes(
         return None;
     }
 
-    let modifier = 1
-        + mods.shift as u8
-        + 2 * mods.alt as u8
-        + 4 * mods.control as u8;
+    let modifier = 1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.control as u8;
 
     // Kitty reserves private-use codepoints for keypad keys so they remain
     // distinguishable from the corresponding top-row characters.
@@ -1035,7 +1048,6 @@ fn kitty_key_bytes(
     None
 }
 
-
 /// xterm modifyOtherKeys uses CSI 27;modifier;code~ for modified text keys.
 /// Level 1 is limited to keys whose Ctrl form would otherwise be a C0/DEL
 /// control byte; level 2 reports every modified printable key.
@@ -1055,7 +1067,10 @@ fn modify_other_keys_bytes(
     let modifier = modifier_param(mods);
     if modifier == 1
         || !(keystroke.key == "space" || keystroke.key.chars().count() == 1)
-        || matches!(keystroke.key.as_str(), "enter" | "tab" | "backspace" | "escape")
+        || matches!(
+            keystroke.key.as_str(),
+            "enter" | "tab" | "backspace" | "escape"
+        )
     {
         return None;
     }
@@ -1077,7 +1092,10 @@ fn modify_other_keys_bytes(
     if level == 1 {
         let is_ctrl_control_key = mods.control
             && ch.is_ascii()
-            && (ch.is_ascii_alphabetic() || ('@'..='_').contains(&ch) || ('2'..='8').contains(&ch) || matches!(ch, ' ' | '/' | '?'));
+            && (ch.is_ascii_alphabetic()
+                || ('@'..='_').contains(&ch)
+                || ('2'..='8').contains(&ch)
+                || matches!(ch, ' ' | '/' | '?'));
         if !is_ctrl_control_key {
             return None;
         }
@@ -1176,8 +1194,11 @@ fn special_key_bytes(
 #[cfg(test)]
 mod tests {
     use super::super::{SimpleDimensions, TerminalEventProxy};
-    use super::{keystroke_to_bytes, keystroke_to_bytes_with_modify_other_keys, pasted_line_count, paste_bytes, selection_columns};
     use super::is_dead_key;
+    use super::{
+        keystroke_to_bytes, keystroke_to_bytes_with_modify_other_keys, paste_bytes,
+        pasted_line_count, selection_columns,
+    };
     use alacritty_terminal::{
         index::{Column, Line, Point, Side},
         selection::{Selection, SelectionRange, SelectionType},
@@ -1333,7 +1354,10 @@ mod tests {
             assert!(!payload.contains(&0x1b), "bracketed={bracketed}");
         }
         // C0 controls other than tab and line breaks are dropped; text stays.
-        assert_eq!(paste_bytes("a\x03\x04\x00b\tc", true), b"\x1b[200~ab\tc\x1b[201~");
+        assert_eq!(
+            paste_bytes("a\x03\x04\x00b\tc", true),
+            b"\x1b[200~ab\tc\x1b[201~"
+        );
     }
 
     #[test]
@@ -1346,11 +1370,23 @@ mod tests {
     }
 
     fn bytes(keys: &'static str, app_cursor: bool) -> Option<Vec<u8>> {
-        keystroke_to_bytes(&Keystroke::parse(keys).unwrap(), app_cursor, false, TermMode::empty(), false)
+        keystroke_to_bytes(
+            &Keystroke::parse(keys).unwrap(),
+            app_cursor,
+            false,
+            TermMode::empty(),
+            false,
+        )
     }
 
     fn keypad_bytes(keys: &'static str, app_keypad: bool) -> Option<Vec<u8>> {
-        keystroke_to_bytes(&Keystroke::parse(keys).unwrap(), false, app_keypad, TermMode::empty(), false)
+        keystroke_to_bytes(
+            &Keystroke::parse(keys).unwrap(),
+            false,
+            app_keypad,
+            TermMode::empty(),
+            false,
+        )
     }
 
     #[test]
@@ -1365,7 +1401,11 @@ mod tests {
     #[test]
     fn altgr_characters_reach_the_pty_verbatim() {
         // Spanish layout: AltGr+1 '|', AltGr+2 '@', AltGr+8 '['.
-        for (keys, ch) in [("ctrl-alt-1", "|"), ("ctrl-alt-2", "@"), ("ctrl-alt-8", "[")] {
+        for (keys, ch) in [
+            ("ctrl-alt-1", "|"),
+            ("ctrl-alt-2", "@"),
+            ("ctrl-alt-8", "["),
+        ] {
             let mut keystroke = Keystroke::parse(keys).unwrap();
             keystroke.key_char = Some(ch.to_string());
             assert_eq!(
@@ -1455,15 +1495,33 @@ mod tests {
     fn kitty_disambiguates_modified_text_and_escape() {
         let mode = TermMode::DISAMBIGUATE_ESC_CODES;
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("ctrl-i").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("ctrl-i").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\x1b[105;5u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("alt-a").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("alt-a").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\x1b[97;3u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("escape").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("escape").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\x1b[27;1u".to_vec())
         );
         let mut plain = Keystroke::parse("a").unwrap();
@@ -1506,7 +1564,13 @@ mod tests {
             Some(b"\x1b[97;1u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("ctrl-shift-a").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("ctrl-shift-a").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\x1b[97;6u".to_vec())
         );
         assert_eq!(
@@ -1514,23 +1578,39 @@ mod tests {
             Some(b"\x1b[57376;1u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("numpad1").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("numpad1").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\x1b[57400;1u".to_vec())
         );
         // These retain their legacy bytes even in report-all mode.
         assert_eq!(
-            keystroke_to_bytes(&Keystroke::parse("enter").unwrap(), false, false, mode, false),
+            keystroke_to_bytes(
+                &Keystroke::parse("enter").unwrap(),
+                false,
+                false,
+                mode,
+                false
+            ),
             Some(b"\r".to_vec())
         );
     }
-
 
     #[test]
     fn encodes_xterm_modify_other_keys_levels() {
         let mode = TermMode::empty();
         let encode = |key: &'static str, level| {
             keystroke_to_bytes_with_modify_other_keys(
-                &Keystroke::parse(key).unwrap(), false, false, mode, false, level,
+                &Keystroke::parse(key).unwrap(),
+                false,
+                false,
+                mode,
+                false,
+                level,
             )
         };
         assert_eq!(encode("ctrl-i", 1), Some(b"\x1b[27;5;105~".to_vec()));
@@ -1550,11 +1630,25 @@ mod tests {
         let mut altgr = Keystroke::parse("ctrl-alt-2").unwrap();
         altgr.key_char = Some("@".to_string());
         assert_eq!(
-            keystroke_to_bytes_with_modify_other_keys(&altgr, false, false, TermMode::empty(), true, 2),
+            keystroke_to_bytes_with_modify_other_keys(
+                &altgr,
+                false,
+                false,
+                TermMode::empty(),
+                true,
+                2
+            ),
             Some(b"@".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes_with_modify_other_keys(&Keystroke::parse("ctrl-tab").unwrap(), false, false, TermMode::empty(), false, 2),
+            keystroke_to_bytes_with_modify_other_keys(
+                &Keystroke::parse("ctrl-tab").unwrap(),
+                false,
+                false,
+                TermMode::empty(),
+                false,
+                2
+            ),
             None
         );
     }

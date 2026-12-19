@@ -45,7 +45,11 @@ pub async fn create(
     let password = password.to_string();
     let (created, library) = tokio::task::spawn_blocking(move || {
         let created = Vault::create(&path, &password);
-        let library = if created.is_ok() { script_store::open_with_master(&password) } else { ScriptsLibrary::Closed };
+        let library = if created.is_ok() {
+            script_store::open_with_master(&password)
+        } else {
+            ScriptsLibrary::Closed
+        };
         (created, library)
     })
     .await
@@ -71,7 +75,11 @@ pub async fn unlock(
     // The scripts library opens with the same password in the same background task.
     let (unlocked, library) = tokio::task::spawn_blocking(move || {
         let unlocked = Vault::unlock(&path, &password);
-        let library = if unlocked.is_ok() { script_store::open_with_master(&password) } else { ScriptsLibrary::Closed };
+        let library = if unlocked.is_ok() {
+            script_store::open_with_master(&password)
+        } else {
+            ScriptsLibrary::Closed
+        };
         (unlocked, library)
     })
     .await
@@ -110,7 +118,9 @@ pub async fn change_password(
         .map_err(code)?;
 
     // 2) take the vault out of state, change the password, and put it back
-    let mut vault = lock_state(state).take().ok_or_else(|| "locked".to_string())?;
+    let mut vault = lock_state(state)
+        .take()
+        .ok_or_else(|| "locked".to_string())?;
     let new_password = new_password.to_string();
     let new_password_for_scripts = new_password.clone();
     let (vault, result) = tokio::task::spawn_blocking(move || {

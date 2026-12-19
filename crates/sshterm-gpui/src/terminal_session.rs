@@ -13,7 +13,7 @@ use gpui_kit::{App, WeakEntity};
 use sshterm_core::session::{SessionEvent, SessionManager, SessionReceiver};
 use sshterm_terminal::{OutputSink, TerminalIo, TerminalView, WindowSize};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc as tokio_mpsc, Notify};
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
 pub struct SessionIo {
     log_queue: Arc<Mutex<ScreenLogQueue>>,
@@ -123,7 +123,9 @@ impl ScreenLogQueue {
         }
         if self.truncated
             && !self.finished
-            && self.pending_bytes.saturating_add(SCREEN_LOG_DROPPED_MARKER.len())
+            && self
+                .pending_bytes
+                .saturating_add(SCREEN_LOG_DROPPED_MARKER.len())
                 <= MAX_PENDING_SCREEN_LOG_BYTES
         {
             self.messages.push_back(ScreenLogMessage::Text(
@@ -137,7 +139,12 @@ impl ScreenLogQueue {
 }
 
 impl SessionIo {
-    pub fn new(sessions: Arc<SessionManager>, id: String, rt: Handle, remote_session: bool) -> Self {
+    pub fn new(
+        sessions: Arc<SessionManager>,
+        id: String,
+        rt: Handle,
+        remote_session: bool,
+    ) -> Self {
         let (write_tx, mut write_rx) = tokio_mpsc::unbounded_channel();
         let writer_sessions = Arc::clone(&sessions);
         let writer_id = id.clone();
@@ -391,8 +398,7 @@ pub fn pump(
 #[cfg(test)]
 mod screen_log_queue_tests {
     use super::{
-        ScreenLogMessage, ScreenLogQueue, MAX_PENDING_SCREEN_LOG_BYTES,
-        SCREEN_LOG_DROPPED_MARKER,
+        MAX_PENDING_SCREEN_LOG_BYTES, SCREEN_LOG_DROPPED_MARKER, ScreenLogMessage, ScreenLogQueue,
     };
 
     #[test]
@@ -434,7 +440,7 @@ mod screen_log_queue_tests {
 
 #[cfg(test)]
 mod write_health_tests {
-    use super::{is_session_gone, WriteHealth, WriteNotice};
+    use super::{WriteHealth, WriteNotice, is_session_gone};
 
     fn shown(notice: Option<WriteNotice>) -> String {
         match notice {
@@ -457,7 +463,10 @@ mod write_health_tests {
 
         let first = shown(health.on_failure("pty_write"));
         assert!(first.contains("pty_write"), "{first}");
-        assert!(health.on_failure("pty_write").is_none(), "no repeat while failing");
+        assert!(
+            health.on_failure("pty_write").is_none(),
+            "no repeat while failing"
+        );
 
         assert!(matches!(health.on_success(), Some(WriteNotice::Clear)));
         assert!(health.on_success().is_none(), "cleared only once");

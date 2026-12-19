@@ -414,7 +414,12 @@ fn build_dialog(
                 .masked(true)
                 .default_value(secret_default)
         }),
-        key_path: input(window, cx, &i18n::tr("editor.key_path_placeholder"), auth_key),
+        key_path: input(
+            window,
+            cx,
+            &i18n::tr("editor.key_path_placeholder"),
+            auth_key,
+        ),
         keepalive: input(
             window,
             cx,
@@ -466,8 +471,12 @@ fn build_dialog(
                 .unwrap_or_default(),
         ),
         protected: Rc::new(Cell::new(existing.as_ref().is_some_and(|c| c.protected))),
-        disable_session_logging: Rc::new(Cell::new(existing.as_ref().is_some_and(|c| c.disable_session_logging))),
-        allow_remote_clipboard: Rc::new(Cell::new(existing.as_ref().is_some_and(|c| c.allow_remote_clipboard))),
+        disable_session_logging: Rc::new(Cell::new(
+            existing.as_ref().is_some_and(|c| c.disable_session_logging),
+        )),
+        allow_remote_clipboard: Rc::new(Cell::new(
+            existing.as_ref().is_some_and(|c| c.allow_remote_clipboard),
+        )),
         identity: Rc::new(RefCell::new(
             existing.as_ref().and_then(|c| c.identity_color.clone()),
         )),
@@ -623,9 +632,10 @@ fn build_dialog(
             .centered()
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().trigger(|button| {
-                        button.small().label(i18n::tr("editor.cancel"))
-                    }))
+                    .child(
+                        DialogClose::new()
+                            .trigger(|button| button.small().label(i18n::tr("editor.cancel"))),
+                    )
                     .child(
                         DialogAction::new().child(
                             Button::new("save")
@@ -709,11 +719,7 @@ fn section_body(editor: &Rc<Editor>, window: &mut Window, cx: &mut App) -> gpui_
             let editor_for_click = editor.clone();
             v_flex()
                 .gap_3()
-                .child(field(
-                    i18n::tr("editor.keepalive"),
-                    &editor.keepalive,
-                    cx,
-                ))
+                .child(field(i18n::tr("editor.keepalive"), &editor.keepalive, cx))
                 .child(
                     Checkbox::new("protected")
                         .label(i18n::tr("editor.broadcast_protected"))
@@ -777,7 +783,11 @@ fn auth_body(editor: &Rc<Editor>, cx: &mut App) -> gpui_kit::AnyElement {
     match choice {
         AuthKind::Password => {
             body = body
-                .child(field(i18n::tr("editor.password_label"), &editor.password, cx))
+                .child(field(
+                    i18n::tr("editor.password_label"),
+                    &editor.password,
+                    cx,
+                ))
                 .child(note(i18n::tr("editor.note.password"), cx));
         }
         AuthKind::Key => {
@@ -1263,16 +1273,8 @@ fn colors_body(editor: &Rc<Editor>, cx: &mut App) -> gpui_kit::AnyElement {
                 )
                 .child(swatches),
         )
-        .child(field(
-            i18n::tr("editor.fg_override"),
-            &editor.fg,
-            cx,
-        ))
-        .child(field(
-            i18n::tr("editor.bg_override"),
-            &editor.bg,
-            cx,
-        ))
+        .child(field(i18n::tr("editor.fg_override"), &editor.fg, cx))
+        .child(field(i18n::tr("editor.bg_override"), &editor.bg, cx))
         .child(
             div()
                 .text_size(px(theme::text::META))
@@ -1305,11 +1307,7 @@ fn save(
     let user = editor.user.read(cx).value().trim().to_string();
     let port: u16 = editor.port.read(cx).value().trim().parse().unwrap_or(0);
     if name.is_empty() || host.is_empty() || user.is_empty() || port == 0 {
-        return fail(
-            window,
-            cx,
-            i18n::tr("editor.error.required"),
-        );
+        return fail(window, cx, i18n::tr("editor.error.required"));
     }
     let keepalive: u32 = match editor.keepalive.read(cx).value().trim().parse() {
         Ok(value) if value <= 3600 => value,
@@ -1329,11 +1327,7 @@ fn save(
         (true, true) => None,
         (false, false) if valid_hex(&fg) && valid_hex(&bg) => Some(Colors { fg, bg }),
         _ => {
-            return fail(
-                window,
-                cx,
-                i18n::tr("editor.error.colors"),
-            );
+            return fail(window, cx, i18n::tr("editor.error.colors"));
         }
     };
     let sftp_port = editor.sftp_port.read(cx).value().trim().to_string();
@@ -1361,11 +1355,7 @@ fn save(
         let description = row.description.read(cx).value().trim().to_string();
         let enabled = row.enabled.get();
         if bind.is_empty() || (row.kind.get() != 2 && dest.is_empty()) {
-            return fail(
-                window,
-                cx,
-                i18n::tr("editor.error.tunnel"),
-            );
+            return fail(window, cx, i18n::tr("editor.error.tunnel"));
         }
         tunnels.push(match row.kind.get() {
             0 => Tunnel::Local {
@@ -1436,11 +1426,7 @@ fn save(
             let _ = workspace.update(cx, |ws, cx| ws.refresh_tree(cx));
             true
         }
-        Err(code) => fail(
-            window,
-            cx,
-            i18n::tr_with("editor.error.save", "code", code),
-        ),
+        Err(code) => fail(window, cx, i18n::tr_with("editor.error.save", "code", code)),
     }
 }
 

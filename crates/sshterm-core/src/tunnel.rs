@@ -136,7 +136,6 @@ fn read_bounded_stderr_line<R: BufRead>(reader: &mut R) -> std::io::Result<Optio
     Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }
 
-
 fn prompt_identity(user: &str, host: &str) -> (String, String) {
     (
         user.to_ascii_lowercase(),
@@ -346,7 +345,8 @@ fn monitor_process(
     stderr: Option<ChildStderr>,
     config_file: Option<PathBuf>,
 ) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(TUNNEL_STDERR_CHANNEL_CAPACITY);
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<String>(TUNNEL_STDERR_CHANNEL_CAPACITY);
     let _stderr_thread = stderr.map(|stderr| {
         thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
@@ -603,12 +603,18 @@ mod tests {
 
     #[test]
     fn stderr_reader_caps_lines_and_consumes_the_remainder() {
-        let input = format!("{}\nnext line\n", "x".repeat(MAX_TUNNEL_STDERR_LINE_BYTES * 3));
+        let input = format!(
+            "{}\nnext line\n",
+            "x".repeat(MAX_TUNNEL_STDERR_LINE_BYTES * 3)
+        );
         let mut reader = std::io::Cursor::new(input.into_bytes());
 
         let first = read_bounded_stderr_line(&mut reader).unwrap().unwrap();
         assert_eq!(first.len(), MAX_TUNNEL_STDERR_LINE_BYTES);
-        assert_eq!(read_bounded_stderr_line(&mut reader).unwrap().as_deref(), Some("next line"));
+        assert_eq!(
+            read_bounded_stderr_line(&mut reader).unwrap().as_deref(),
+            Some("next line")
+        );
         assert_eq!(read_bounded_stderr_line(&mut reader).unwrap(), None);
     }
 

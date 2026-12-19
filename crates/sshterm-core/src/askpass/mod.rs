@@ -9,10 +9,10 @@
 //! The password never appears on a command line or in a file.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rand::{rngs::OsRng, RngCore};
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -90,7 +90,11 @@ impl AskpassServer {
             })
             .collect();
         start_pipe_server(pipe_name.clone(), token.clone(), credentials, stop.clone())?;
-        Ok(Self { pipe_name, token, stop })
+        Ok(Self {
+            pipe_name,
+            token,
+            stop,
+        })
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -186,7 +190,8 @@ fn credential_index(prompt: &str, credentials: &[StoredCredential]) -> Option<us
         let requested = trimmed.get(path_start..path_end)?;
         return credentials.iter().position(|c| {
             c.key_path.as_deref().is_some_and(|path| {
-                path.replace('/', "\\").eq_ignore_ascii_case(&requested.replace('/', "\\"))
+                path.replace('/', "\\")
+                    .eq_ignore_ascii_case(&requested.replace('/', "\\"))
             })
         });
     }
@@ -260,8 +265,8 @@ fn start_pipe_server(
     // The pipe is created with a current-user-only DACL at creation time. If
     // that fails the session never starts: there must be no pipe that could
     // deliver the password with broader permissions than intended.
-    let mut server = acl::create_secure_pipe(&name, 4096, 4096, true, true)
-        .map_err(|_| "askpass_acl")?;
+    let mut server =
+        acl::create_secure_pipe(&name, 4096, 4096, true, true).map_err(|_| "askpass_acl")?;
 
     // The session token authorizes requests to this private pipe. Each
     // matching credential is delivered at most once, so a copied helper
@@ -337,7 +342,12 @@ mod tests {
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
     }
 
-    fn credential(user: &str, host: &str, key_path: Option<&str>, password: &str) -> StoredCredential {
+    fn credential(
+        user: &str,
+        host: &str,
+        key_path: Option<&str>,
+        password: &str,
+    ) -> StoredCredential {
         StoredCredential {
             user: user.into(),
             host: host.into(),
@@ -360,7 +370,10 @@ mod tests {
             credential_index("deploy@10.0.0.8's password: ", &credentials),
             Some(1)
         );
-        assert_eq!(credential_index("root@other-host's password: ", &credentials), None);
+        assert_eq!(
+            credential_index("root@other-host's password: ", &credentials),
+            None
+        );
     }
 
     #[test]
@@ -394,15 +407,21 @@ mod tests {
              ED25519 key fingerprint is SHA256:abcd.\n\
              Are you sure you want to continue connecting (yes/no/[fingerprint])? "
         ));
-        assert!(is_host_key_prompt("Please type 'yes', 'no' or the fingerprint: "));
-        assert!(is_host_key_prompt("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"));
+        assert!(is_host_key_prompt(
+            "Please type 'yes', 'no' or the fingerprint: "
+        ));
+        assert!(is_host_key_prompt(
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"
+        ));
     }
 
     #[test]
     fn credential_prompts_still_reach_the_helper() {
         assert!(!is_host_key_prompt("olfo@192.168.1.2's password: "));
         assert!(!is_host_key_prompt("Password: "));
-        assert!(!is_host_key_prompt("Enter passphrase for key 'C:\\Users\\me\\id_ed25519': "));
+        assert!(!is_host_key_prompt(
+            "Enter passphrase for key 'C:\\Users\\me\\id_ed25519': "
+        ));
     }
 
     /// Exercises the real production server loop (start -> connect -> reply),
@@ -423,7 +442,7 @@ mod tests {
                 key_path: None,
                 password: "s3cret".into(),
             }])
-                .expect("AskpassServer::start must succeed");
+            .expect("AskpassServer::start must succeed");
             let pipe = server.pipe_name().to_string();
             let token = server.token().to_string();
 
@@ -431,13 +450,16 @@ mod tests {
             std::thread::spawn(move || {
                 let _ = tx.send(exchange(&pipe, &token, "olfo@192.168.1.2's password: "));
             });
-            let received = tokio::task::spawn_blocking(move || {
-                rx.recv_timeout(Duration::from_secs(10))
-            })
-            .await
-            .expect("blocking task panicked")
-            .expect("server never answered");
-            assert_eq!(received.unwrap(), "s3cret", "server must return the password");
+            let received =
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+                    .await
+                    .expect("blocking task panicked")
+                    .expect("server never answered");
+            assert_eq!(
+                received.unwrap(),
+                "s3cret",
+                "server must return the password"
+            );
             drop(server);
         });
     }
@@ -489,7 +511,10 @@ mod tests {
             })
             .await
             .expect("replay askpass task panicked");
-            assert!(replay.is_err(), "the same credential must not be delivered twice");
+            assert!(
+                replay.is_err(),
+                "the same credential must not be delivered twice"
+            );
             drop(server);
         });
     }
@@ -503,7 +528,11 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let name = format!(r"\\.\pipe\sshterm-test-{}-{}", std::process::id(), random_hex(4));
+        let name = format!(
+            r"\\.\pipe\sshterm-test-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        );
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

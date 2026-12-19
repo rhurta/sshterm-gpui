@@ -1,7 +1,7 @@
 use alacritty_terminal::{
     term::{
         cell::{Cell, Flags},
-        color::{Colors, COUNT as COLOR_COUNT},
+        color::{COUNT as COLOR_COUNT, Colors},
     },
     vte::ansi,
 };
@@ -256,13 +256,7 @@ fn color_cube(idx: u8) -> ansi::Rgb {
     let r = idx / 36;
     let g = (idx / 6) % 6;
     let b = idx % 6;
-    let level = |v: u8| -> u8 {
-        if v == 0 {
-            0
-        } else {
-            55 + v * 40
-        }
-    };
+    let level = |v: u8| -> u8 { if v == 0 { 0 } else { 55 + v * 40 } };
     ansi::Rgb {
         r: level(r),
         g: level(g),
@@ -314,18 +308,10 @@ pub(crate) fn apca_contrast(text: Rgba, background: Rgba) -> f32 {
     }
     let contrast = if background > text {
         let sapc = (background.powf(0.56) - text.powf(0.57)) * 1.14;
-        if sapc < 0.1 {
-            0.0
-        } else {
-            sapc - 0.027
-        }
+        if sapc < 0.1 { 0.0 } else { sapc - 0.027 }
     } else {
         let sapc = (background.powf(0.65) - text.powf(0.62)) * 1.14;
-        if sapc > -0.1 {
-            0.0
-        } else {
-            sapc + 0.027
-        }
+        if sapc > -0.1 { 0.0 } else { sapc + 0.027 }
     };
     contrast * 100.0
 }

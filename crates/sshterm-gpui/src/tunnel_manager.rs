@@ -63,11 +63,7 @@ pub fn open(
         let statuses = state.manager.list();
         let error = state.error.borrow().clone();
 
-        let mut list = v_flex()
-            .gap_1()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar();
+        let mut list = v_flex().gap_1().flex_1().min_h_0().overflow_y_scrollbar();
         let mut visible = 0;
         for (index, connection) in summaries
             .iter()
@@ -327,60 +323,52 @@ pub fn open(
         let stop_all_error = Rc::clone(&state.error);
         let search_update_start_all = search.clone();
         let search_update_stop_all = search.clone();
-        let body = v_flex()
-            .gap_2()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&search)))
-                    .child(
-                        Button::new("tunnels-start-all")
-                            .ghost()
-                            .small()
-                            .label(i18n::tr("tunnels.start_all"))
-                            .on_click({
-                                let state = Rc::clone(&state);
-                                move |_, _, cx| {
-                                    let guard = vault_service::lock_state(&state.vault);
-                                    if let Some(vault) = guard.as_ref() {
-                                        let mut errors = Vec::new();
-                                        for connection in store::conn_list(vault)
-                                            .into_iter()
-                                            .filter(|connection| connection.tunnel_count > 0)
+        let body = v_flex().gap_2().w_full().flex_1().min_h_0().child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().child(Input::new(&search)))
+                .child(
+                    Button::new("tunnels-start-all")
+                        .ghost()
+                        .small()
+                        .label(i18n::tr("tunnels.start_all"))
+                        .on_click({
+                            let state = Rc::clone(&state);
+                            move |_, _, cx| {
+                                let guard = vault_service::lock_state(&state.vault);
+                                if let Some(vault) = guard.as_ref() {
+                                    let mut errors = Vec::new();
+                                    for connection in store::conn_list(vault)
+                                        .into_iter()
+                                        .filter(|connection| connection.tunnel_count > 0)
+                                    {
+                                        if let Err(error) =
+                                            state.manager.start(vault, &connection.id)
                                         {
-                                            if let Err(error) =
-                                                state.manager.start(vault, &connection.id)
-                                            {
-                                                errors.push(format!(
-                                                    "{}: {error}",
-                                                    connection.name,
-                                                ));
-                                            }
+                                            errors.push(format!("{}: {error}", connection.name,));
                                         }
-                                        *start_all_error.borrow_mut() =
-                                            (!errors.is_empty()).then(|| errors.join("\n"));
-                                    } else {
-                                        *start_all_error.borrow_mut() =
-                                            Some(i18n::tr("tunnels.vault_locked"));
                                     }
-                                    search_update_start_all.update(cx, |_, cx| cx.notify());
+                                    *start_all_error.borrow_mut() =
+                                        (!errors.is_empty()).then(|| errors.join("\n"));
+                                } else {
+                                    *start_all_error.borrow_mut() =
+                                        Some(i18n::tr("tunnels.vault_locked"));
                                 }
-                            }),
-                    )
-                    .child(
-                        Button::new("tunnels-stop-all")
-                            .ghost()
-                            .small()
-                            .label(i18n::tr("tunnels.stop_all"))
-                            .on_click(move |_, _, cx| {
-                                *stop_all_error.borrow_mut() = stop_all_manager.stop_all().err();
-                                search_update_stop_all.update(cx, |_, cx| cx.notify());
-                            }),
-                    ),
-            );
+                                search_update_start_all.update(cx, |_, cx| cx.notify());
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("tunnels-stop-all")
+                        .ghost()
+                        .small()
+                        .label(i18n::tr("tunnels.stop_all"))
+                        .on_click(move |_, _, cx| {
+                            *stop_all_error.borrow_mut() = stop_all_manager.stop_all().err();
+                            search_update_stop_all.update(cx, |_, cx| cx.notify());
+                        }),
+                ),
+        );
         let body = if let Some(message) = error {
             body.child(
                 div()

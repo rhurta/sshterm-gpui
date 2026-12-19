@@ -88,24 +88,20 @@ pub fn open(window: &mut Window, cx: &mut App) {
             let disabled = !valid;
             let set_error = set.error.clone();
             let choose_state = filter_state.clone();
-            let mut row = h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new(("highlight-set", index))
-                        .ghost()
-                        .small()
-                        .selected(is_selected)
-                        .disabled(disabled)
-                        .label(format!("{} ({})", name, set.rule_count))
-                        .on_click(move |_, _, cx| {
-                            *choose_state.selected.borrow_mut() = Some(name.clone());
-                            *choose_state.result.borrow_mut() = None;
-                            *choose_state.error.borrow_mut() = None;
-                            refresh(&choose_state, cx);
-                        }),
-                );
+            let mut row = h_flex().w_full().items_center().gap_2().child(
+                Button::new(("highlight-set", index))
+                    .ghost()
+                    .small()
+                    .selected(is_selected)
+                    .disabled(disabled)
+                    .label(format!("{} ({})", name, set.rule_count))
+                    .on_click(move |_, _, cx| {
+                        *choose_state.selected.borrow_mut() = Some(name.clone());
+                        *choose_state.result.borrow_mut() = None;
+                        *choose_state.error.borrow_mut() = None;
+                        refresh(&choose_state, cx);
+                    }),
+            );
             if let Some(error) = set_error {
                 row = row.child(
                     div()
@@ -153,9 +149,12 @@ pub fn open(window: &mut Window, cx: &mut App) {
             .width(width)
             .h(height)
             .centered()
-            .footer(DialogFooter::new().child(DialogClose::new().trigger(|button| {
-                button.small().label(i18n::tr("highlight.close"))
-            })))
+            .footer(
+                DialogFooter::new().child(
+                    DialogClose::new()
+                        .trigger(|button| button.small().label(i18n::tr("highlight.close"))),
+                ),
+            )
             .child(
                 v_flex()
                     .gap_2()

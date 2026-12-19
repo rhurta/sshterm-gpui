@@ -42,7 +42,12 @@ const SOURCES: [(&str, &str); 4] = [
 fn default_path(source: &str) -> String {
     match source {
         "ssh_config" => import::home_dir()
-            .map(|home| home.join(".ssh").join("config").to_string_lossy().to_string())
+            .map(|home| {
+                home.join(".ssh")
+                    .join("config")
+                    .to_string_lossy()
+                    .to_string()
+            })
             .unwrap_or_default(),
         "winsshterm" => String::new(),
         _ => String::new(),
@@ -234,28 +239,29 @@ impl ImportDialog {
                         .child(i18n::tr("import.source")),
                 )
                 .child(
-                    DropdownButton::new("import-source").button(
-                        Button::new("import-source-button").small().label(
-                            SOURCES
-                                .iter()
-                                .find(|(value, _)| *value == self.source)
-                                .map(|(_, label)| i18n::tr(label))
-                                .unwrap_or_else(|| i18n::tr("import.source.ssh_config")),
-                        ),
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (value, label) in SOURCES {
-                            let weak_source = weak_source.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(i18n::tr(label)).on_click(move |_, window, cx| {
-                                    let _ = weak_source.update(cx, |this, cx| {
-                                        this.set_source(value, window, cx)
-                                    });
-                                }),
-                            );
-                        }
-                        menu
-                    }),
+                    DropdownButton::new("import-source")
+                        .button(
+                            Button::new("import-source-button").small().label(
+                                SOURCES
+                                    .iter()
+                                    .find(|(value, _)| *value == self.source)
+                                    .map(|(_, label)| i18n::tr(label))
+                                    .unwrap_or_else(|| i18n::tr("import.source.ssh_config")),
+                            ),
+                        )
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (value, label) in SOURCES {
+                                let weak_source = weak_source.clone();
+                                menu = menu.item(PopupMenuItem::new(i18n::tr(label)).on_click(
+                                    move |_, window, cx| {
+                                        let _ = weak_source.update(cx, |this, cx| {
+                                            this.set_source(value, window, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
                 ),
         );
 
@@ -263,52 +269,50 @@ impl ImportDialog {
             let weak_pick = cx.entity().downgrade();
             let rt = self.rt.clone();
             let path_input = self.path_input.clone();
-            body = body.child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(theme::text::CONTROL))
-                            .text_color(theme.muted_foreground)
-                            .w(px(52.))
-                            .child(i18n::tr("import.path")),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.path_input)
-                                .text_size(px(theme::text::CONTROL)),
-                        ),
-                    )
-                    .child(
-                        Button::new("import-browse")
-                            .small()
-                            .ghost()
-                            .icon(IconName::FolderOpen)
-                            .label(i18n::tr("import.browse"))
-                            .on_click(move |_, window, cx| {
-                                let weak_pick = weak_pick.clone();
-                                let path_input = path_input.clone();
-                                file_picker::open(
-                                    window,
-                                    cx,
-                                    rt.clone(),
-                                    i18n::tr("import.choose_source_file"),
-                                    path_input.read(cx).value().to_string(),
-                                    move |window, cx, picked| {
-                                        let _ = weak_pick.update(cx, |this, cx| {
-                                            this.path_input.update(cx, |input, cx| {
-                                                input.set_value(picked, window, cx)
+            body =
+                body.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::text::CONTROL))
+                                .text_color(theme.muted_foreground)
+                                .w(px(52.))
+                                .child(i18n::tr("import.path")),
+                        )
+                        .child(div().flex_1().min_w_0().child(
+                            Input::new(&self.path_input).text_size(px(theme::text::CONTROL)),
+                        ))
+                        .child(
+                            Button::new("import-browse")
+                                .small()
+                                .ghost()
+                                .icon(IconName::FolderOpen)
+                                .label(i18n::tr("import.browse"))
+                                .on_click(move |_, window, cx| {
+                                    let weak_pick = weak_pick.clone();
+                                    let path_input = path_input.clone();
+                                    file_picker::open(
+                                        window,
+                                        cx,
+                                        rt.clone(),
+                                        i18n::tr("import.choose_source_file"),
+                                        path_input.read(cx).value().to_string(),
+                                        move |window, cx, picked| {
+                                            let _ = weak_pick.update(cx, |this, cx| {
+                                                this.path_input.update(cx, |input, cx| {
+                                                    input.set_value(picked, window, cx)
+                                                });
+                                                this.preview = None;
+                                                this.result = None;
+                                                cx.notify();
                                             });
-                                            this.preview = None;
-                                            this.result = None;
-                                            cx.notify();
-                                        });
-                                    },
-                                );
-                            }),
-                    ),
-            );
+                                        },
+                                    );
+                                }),
+                        ),
+                );
         }
 
         body = body.child(
@@ -338,10 +342,10 @@ impl ImportDialog {
                 v_flex()
                     .gap_1()
                     .text_size(px(theme::text::CONTROL))
-                    .child(i18n::tr_with("import.result", "created", report.created).replace(
-                        "%{skipped}",
-                        &report.skipped.len().to_string(),
-                    ))
+                    .child(
+                        i18n::tr_with("import.result", "created", report.created)
+                            .replace("%{skipped}", &report.skipped.len().to_string()),
+                    )
                     .when(report.folders_created > 0, |this| {
                         this.child(i18n::tr_with(
                             "import.folders",
@@ -413,9 +417,11 @@ impl ImportDialog {
             .on_cancel(move |_, _, _| !busy)
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().trigger(|button| {
-                        button.outline().small().label(i18n::tr("import.close"))
-                    }))
+                    .child(
+                        DialogClose::new().trigger(|button| {
+                            button.outline().small().label(i18n::tr("import.close"))
+                        }),
+                    )
                     .child(
                         Button::new("import-preview-button")
                             .small()
@@ -425,16 +431,18 @@ impl ImportDialog {
                                 let _ = weak_preview.update(cx, |this, cx| this.preview(cx));
                             }),
                     )
-                    .child(DialogAction::new().child(
-                        Button::new("import-apply-button")
-                            .small()
-                            .primary()
-                            .label(i18n::tr("import.apply"))
-                            .disabled(busy || !has_preview)
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_apply.update(cx, |this, cx| this.apply(cx));
-                            }),
-                    )),
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("import-apply-button")
+                                .small()
+                                .primary()
+                                .label(i18n::tr("import.apply"))
+                                .disabled(busy || !has_preview)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_apply.update(cx, |this, cx| this.apply(cx));
+                                }),
+                        ),
+                    ),
             )
             .child(body)
     }

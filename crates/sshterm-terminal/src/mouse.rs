@@ -7,11 +7,11 @@
 
 use super::{CellPosition, TerminalView, WheelMode};
 use alacritty_terminal::{grid::Scroll, term::TermMode};
-use sshterm_core::logger::{DebugEvent, append_debug_event};
 use gpui_kit::{
-    px, Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollEvent, Window,
+    Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, Window, px,
 };
+use sshterm_core::logger::{DebugEvent, append_debug_event};
 
 /// Button codes from the xterm mouse protocol.
 const LEFT: u8 = 0;
@@ -21,7 +21,6 @@ const NO_BUTTON: u8 = 3;
 const MOTION: u8 = 32;
 const WHEEL_UP: u8 = 64;
 const WHEEL_DOWN: u8 = 65;
-
 
 /// Accumulate fractional wheel motion only while the gesture keeps the same
 /// semantic target and direction. A mode switch or reversal starts a new gesture.
@@ -34,8 +33,8 @@ fn accumulate_wheel_steps(
 ) -> i32 {
     let direction = delta_lines.signum() as i8;
     if direction != 0 {
-        let same_gesture = *last_mode == Some(mode)
-            && (*last_direction == 0 || *last_direction == direction);
+        let same_gesture =
+            *last_mode == Some(mode) && (*last_direction == 0 || *last_direction == direction);
         if !same_gesture {
             *remainder = 0.0;
         }
@@ -83,7 +82,8 @@ impl TerminalView {
             }
             if event.click_count <= 1 {
                 if let Some(url) = self.ordinary_url_at(event.position) {
-                    let _ = append_debug_event(DebugEvent::TerminalLinkActivated { kind: "plain_url" });
+                    let _ =
+                        append_debug_event(DebugEvent::TerminalLinkActivated { kind: "plain_url" });
                     cx.open_url(&url);
                     window.focus(&self.focus_handle, cx);
                     cx.stop_propagation();
@@ -384,7 +384,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod wheel_tests {
     use super::accumulate_wheel_steps;
@@ -440,4 +439,3 @@ mod wheel_tests {
         }
     }
 }
-

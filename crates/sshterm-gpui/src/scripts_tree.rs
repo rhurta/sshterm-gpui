@@ -82,7 +82,9 @@ fn subtree_has_match(node: &ScriptSummary, query: &str, matches: &HashSet<String
         }
         ScriptSummary::Folder { name, children, .. } => {
             name.to_lowercase().contains(query)
-                || children.iter().any(|child| subtree_has_match(child, query, matches))
+                || children
+                    .iter()
+                    .any(|child| subtree_has_match(child, query, matches))
         }
     }
 }
@@ -118,7 +120,9 @@ fn walk(
             continue;
         }
         match node {
-            ScriptSummary::Script { id, name, favorite, .. } => rows.push(ScriptRow {
+            ScriptSummary::Script {
+                id, name, favorite, ..
+            } => rows.push(ScriptRow {
                 id: id.clone(),
                 name: name.clone(),
                 is_folder: false,
@@ -128,7 +132,11 @@ fn walk(
             }),
             ScriptSummary::Folder { id, name, children } => {
                 let folder_matches = name.to_lowercase().contains(query);
-                let open = if query.is_empty() { expanded.contains(id) } else { true };
+                let open = if query.is_empty() {
+                    expanded.contains(id)
+                } else {
+                    true
+                };
                 rows.push(ScriptRow {
                     id: id.clone(),
                     name: name.clone(),
@@ -160,7 +168,11 @@ pub fn move_destinations(nodes: &[ScriptSummary], exclude: &str) -> Vec<(String,
                 if id == exclude {
                     continue;
                 }
-                let label = if path.is_empty() { name.clone() } else { format!("{path} / {name}") };
+                let label = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path} / {name}")
+                };
                 out.push((id.clone(), label.clone()));
                 walk(children, exclude, &label, out);
             }
@@ -201,7 +213,11 @@ mod tests {
     use super::*;
 
     fn folder(id: &str, name: &str, children: Vec<ScriptSummary>) -> ScriptSummary {
-        ScriptSummary::Folder { id: id.into(), name: name.into(), children }
+        ScriptSummary::Folder {
+            id: id.into(),
+            name: name.into(),
+            children,
+        }
     }
 
     fn script(id: &str, name: &str, favorite: bool) -> ScriptSummary {
@@ -218,12 +234,22 @@ mod tests {
         vec![
             script("top", "uptime check", true),
             folder("ops", "Ops", vec![script("disk", "disk usage", false)]),
-            folder("db", "Database", vec![folder("pg", "Postgres", vec![script("vacuum", "VACUUM", false)])]),
+            folder(
+                "db",
+                "Database",
+                vec![folder(
+                    "pg",
+                    "Postgres",
+                    vec![script("vacuum", "VACUUM", false)],
+                )],
+            ),
         ]
     }
 
     fn names(rows: &[ScriptRow]) -> Vec<String> {
-        rows.iter().map(|row| format!("{}{}", "  ".repeat(row.depth), row.name)).collect()
+        rows.iter()
+            .map(|row| format!("{}{}", "  ".repeat(row.depth), row.name))
+            .collect()
     }
 
     #[test]
@@ -234,7 +260,16 @@ mod tests {
 
         let expanded: HashSet<String> = ["ops".to_string(), "db".to_string()].into();
         let open = visible_rows(&tree, &expanded, "", &HashSet::new());
-        assert_eq!(names(&open), vec!["uptime check", "Ops", "  disk usage", "Database", "  Postgres"]);
+        assert_eq!(
+            names(&open),
+            vec![
+                "uptime check",
+                "Ops",
+                "  disk usage",
+                "Database",
+                "  Postgres"
+            ]
+        );
         assert!(open[1].open && open[3].open && !open[4].open);
         assert!(open[0].favorite && !open[0].is_folder);
     }
@@ -243,7 +278,10 @@ mod tests {
     fn a_query_opens_ancestors_and_shows_a_matching_folder_whole() {
         let tree = sample();
         let by_name = visible_rows(&tree, &HashSet::new(), "vacuum", &HashSet::new());
-        assert_eq!(names(&by_name), vec!["Database", "  Postgres", "    VACUUM"]);
+        assert_eq!(
+            names(&by_name),
+            vec!["Database", "  Postgres", "    VACUUM"]
+        );
         assert!(by_name.iter().all(|row| row.open || !row.is_folder));
 
         // A body match only surfaces through the id set the search returns.
@@ -254,7 +292,10 @@ mod tests {
 
         // A folder name match shows its whole subtree, unfiltered.
         let folder_match = visible_rows(&tree, &HashSet::new(), "postgres", &HashSet::new());
-        assert_eq!(names(&folder_match), vec!["Database", "  Postgres", "    VACUUM"]);
+        assert_eq!(
+            names(&folder_match),
+            vec!["Database", "  Postgres", "    VACUUM"]
+        );
     }
 
     #[test]
@@ -263,8 +304,14 @@ mod tests {
         assert_eq!(target_folder_id(&tree, None), None);
         assert_eq!(target_folder_id(&tree, Some("top")), None);
         assert_eq!(target_folder_id(&tree, Some("ops")).as_deref(), Some("ops"));
-        assert_eq!(target_folder_id(&tree, Some("disk")).as_deref(), Some("ops"));
-        assert_eq!(target_folder_id(&tree, Some("vacuum")).as_deref(), Some("pg"));
+        assert_eq!(
+            target_folder_id(&tree, Some("disk")).as_deref(),
+            Some("ops")
+        );
+        assert_eq!(
+            target_folder_id(&tree, Some("vacuum")).as_deref(),
+            Some("pg")
+        );
         assert_eq!(target_folder_id(&tree, Some("missing")), None);
     }
 
@@ -287,9 +334,21 @@ mod tests {
 
     #[test]
     fn name_suggestions_skip_shebangs_and_comment_punctuation() {
-        assert_eq!(suggest_script_name("#!/bin/bash\ndf -h\n", NAME_SUGGESTION_MAX), "df -h");
-        assert_eq!(suggest_script_name("# restart the agent\r\nsystemctl restart x\r\n", NAME_SUGGESTION_MAX), "restart the agent");
-        assert_eq!(suggest_script_name("\n\n   \nls -la", NAME_SUGGESTION_MAX), "ls -la");
+        assert_eq!(
+            suggest_script_name("#!/bin/bash\ndf -h\n", NAME_SUGGESTION_MAX),
+            "df -h"
+        );
+        assert_eq!(
+            suggest_script_name(
+                "# restart the agent\r\nsystemctl restart x\r\n",
+                NAME_SUGGESTION_MAX
+            ),
+            "restart the agent"
+        );
+        assert_eq!(
+            suggest_script_name("\n\n   \nls -la", NAME_SUGGESTION_MAX),
+            "ls -la"
+        );
         assert_eq!(suggest_script_name("", NAME_SUGGESTION_MAX), "");
         assert_eq!(suggest_script_name("#!/bin/sh", NAME_SUGGESTION_MAX), "");
 

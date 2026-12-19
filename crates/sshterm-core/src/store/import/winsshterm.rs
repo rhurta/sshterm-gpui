@@ -15,41 +15,98 @@ use std::path::PathBuf;
 
 use crate::vault::Auth;
 
-use super::{default_user, home_dir, ImportCandidate, ImportPreview, Skipped};
+use super::{ImportCandidate, ImportPreview, Skipped, default_user, home_dir};
 
 const HOST_KEYS: &[&str] = &[
-    "hostname", "host", "hostaddress", "server", "serveraddress", "address", "ip",
-    "ipaddress", "url", "destination",
+    "hostname",
+    "host",
+    "hostaddress",
+    "server",
+    "serveraddress",
+    "address",
+    "ip",
+    "ipaddress",
+    "url",
+    "destination",
 ];
 const NAME_KEYS: &[&str] = &[
-    "name", "displayname", "caption", "title", "label", "connectionname", "description",
+    "name",
+    "displayname",
+    "caption",
+    "title",
+    "label",
+    "connectionname",
+    "description",
 ];
 const PORT_KEYS: &[&str] = &["port", "portnumber", "sshport"];
 const USER_KEYS: &[&str] = &["username", "user", "login", "loginname", "user_name"];
-const KEY_KEYS: &[&str] = &["identityfile", "privatekey", "keyfile", "privatekeyfile", "key", "identity"];
+const KEY_KEYS: &[&str] = &[
+    "identityfile",
+    "privatekey",
+    "keyfile",
+    "privatekeyfile",
+    "key",
+    "identity",
+];
 const PASSWORD_KEYS: &[&str] = &["password", "pass", "passphrase"];
 
 /// Attribute names carrying the node type in WinSSHTerm exports.
 const TYPE_KEYS: &[&str] = &["type", "nodetype", "kind"];
-const CONTAINER_TYPES: &[&str] = &["container", "folder", "group", "category", "directory", "dir"];
+const CONTAINER_TYPES: &[&str] = &[
+    "container",
+    "folder",
+    "group",
+    "category",
+    "directory",
+    "dir",
+];
 const RECORD_TYPES: &[&str] = &["connection", "session", "server", "host", "ssh"];
 
 /// Tag-name fallback for exports that do not use a `Type` attribute.
 const FOLDER_TAG_KEYS: &[&str] = &[
-    "folder", "group", "category", "container", "connections", "sessions", "root", "tree", "node",
+    "folder",
+    "group",
+    "category",
+    "container",
+    "connections",
+    "sessions",
+    "root",
+    "tree",
+    "node",
 ];
 /// Child elements / attributes that carry a folder path on the record itself.
 const FOLDER_FIELD_KEYS: &[&str] = &[
-    "folder", "folderpath", "group", "grouppath", "category", "categorypath",
-    "path", "location", "parent", "parentpath",
+    "folder",
+    "folderpath",
+    "group",
+    "grouppath",
+    "category",
+    "categorypath",
+    "path",
+    "location",
+    "parent",
+    "parentpath",
 ];
 const PATH_ATTR_KEYS: &[&str] = &[
-    "folder", "folderpath", "group", "grouppath", "category", "categorypath",
-    "path", "pathname", "location", "parent", "parentpath", "tree",
+    "folder",
+    "folderpath",
+    "group",
+    "grouppath",
+    "category",
+    "categorypath",
+    "path",
+    "pathname",
+    "location",
+    "parent",
+    "parentpath",
+    "tree",
 ];
 
 fn default_file() -> Result<PathBuf, &'static str> {
-    Ok(home_dir()?.join("Documents").join("SSHTerm").join("connections.xml"))
+    Ok(home_dir()?
+        .join("Documents")
+        .join("SSHTerm")
+        .join("connections.xml"))
 }
 
 pub fn parse(path: Option<&str>) -> Result<ImportPreview, &'static str> {
@@ -91,7 +148,9 @@ fn split_path(raw: &str) -> Vec<String> {
 /// a leading segment that repeats the innermost ancestor (common in exports
 /// that repeat the parent folder name on every connection).
 fn compose_path(mut ancestors: Vec<String>, explicit: Option<&str>) -> Vec<String> {
-    let Some(raw) = explicit else { return ancestors };
+    let Some(raw) = explicit else {
+        return ancestors;
+    };
     let parts = split_path(raw);
     if parts.is_empty() {
         return ancestors;
@@ -100,7 +159,10 @@ fn compose_path(mut ancestors: Vec<String>, explicit: Option<&str>) -> Vec<Strin
         return parts;
     }
     for part in parts {
-        if ancestors.last().is_some_and(|last| last.eq_ignore_ascii_case(&part)) {
+        if ancestors
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case(&part))
+        {
             continue;
         }
         ancestors.push(part);
@@ -350,7 +412,8 @@ impl Draft {
             self.port = port.parse::<u16>().ok().filter(|p| *p > 0).or(self.port);
         }
         if pick(attrs, PASSWORD_KEYS).is_some() {
-            self.warnings.push("winsshterm_password_not_imported".into());
+            self.warnings
+                .push("winsshterm_password_not_imported".into());
         }
         self.has_any_field = self.name.is_some()
             || self.host.is_some()
@@ -372,7 +435,9 @@ impl Draft {
             "key" => self.key_file = Some(value.to_string()),
             "port" => self.port = value.parse::<u16>().ok().filter(|p| *p > 0).or(self.port),
             "folder" => self.folder_path.extend(split_path(value)),
-            "password" => self.warnings.push("winsshterm_password_not_imported".into()),
+            "password" => self
+                .warnings
+                .push("winsshterm_password_not_imported".into()),
             _ => {}
         }
     }
@@ -381,17 +446,26 @@ impl Draft {
         if !self.has_any_field {
             return Ok(None);
         }
-        let name = self.name.clone().unwrap_or_else(|| self.host.clone().unwrap_or_default());
+        let name = self
+            .name
+            .clone()
+            .unwrap_or_else(|| self.host.clone().unwrap_or_default());
         let label = if self.folder_path.is_empty() {
             name.clone()
         } else {
             format!("{} / {}", self.folder_path.join(" / "), name)
         };
         let Some(host) = self.host.filter(|h| !h.is_empty()) else {
-            return Err(Skipped { label, reason: "missing_host".into() });
+            return Err(Skipped {
+                label,
+                reason: "missing_host".into(),
+            });
         };
         let auth = match self.key_file.filter(|p| !p.is_empty()) {
-            Some(path) => Auth::Key { path, passphrase: None },
+            Some(path) => Auth::Key {
+                path,
+                passphrase: None,
+            },
             None => Auth::Agent,
         };
         Ok(Some(ImportCandidate {
@@ -417,7 +491,10 @@ pub fn parse_text(xml: &str) -> ImportPreview {
         match event {
             Event::Start(name, attrs) => {
                 let kind = classify(&name, &attrs);
-                stack.push(Frame { kind, name: pick(&attrs, NAME_KEYS) });
+                stack.push(Frame {
+                    kind,
+                    name: pick(&attrs, NAME_KEYS),
+                });
                 let depth = stack.len();
                 if kind == NodeKind::Record && draft.is_none() {
                     let explicit = pick(&attrs, PATH_ATTR_KEYS);
@@ -539,7 +616,10 @@ mod tests {
         assert_eq!(preview.candidates.len(), 3);
         assert_eq!(preview.candidates[0].folder_path, Vec::<String>::new());
         assert_eq!(preview.candidates[1].folder_path, vec!["Production"]);
-        assert_eq!(preview.candidates[2].folder_path, vec!["Production", "Edge"]);
+        assert_eq!(
+            preview.candidates[2].folder_path,
+            vec!["Production", "Edge"]
+        );
         assert_eq!(preview.candidates[2].label, "Production / Edge / gw-01");
         assert_eq!(preview.candidates[2].port, 22);
     }
@@ -549,7 +629,12 @@ mod tests {
         let preview = parse_text(NODE_XML);
         assert!(preview.skipped.is_empty());
         assert!(preview.notices.is_empty());
-        assert!(preview.candidates.iter().all(|c| c.host.starts_with("10.0.0.")));
+        assert!(
+            preview
+                .candidates
+                .iter()
+                .all(|c| c.host.starts_with("10.0.0."))
+        );
     }
 
     #[test]

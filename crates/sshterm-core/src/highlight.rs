@@ -294,7 +294,9 @@ impl Matcher {
             return Err("highlight_request_too_large".into());
         }
         let sets = load_sets(dir, wanted)?;
-        Ok(Self { compiled: compile_sets(&sets)? })
+        Ok(Self {
+            compiled: compile_sets(&sets)?,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -449,7 +451,10 @@ fg = "#12"
         let lines = vec!["host 10.0.0.1".into(), "no address".into()];
         let matches = match_rule_sets(&[set], &lines).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!((matches[0].line, matches[0].start, matches[0].end), (0, 5, 13));
+        assert_eq!(
+            (matches[0].line, matches[0].start, matches[0].end),
+            (0, 5, 13)
+        );
         assert!(matches[0].bold);
     }
 
@@ -459,24 +464,68 @@ fg = "#12"
             name: "scopes".into(),
             prompt: Some(r"^user@host:\$ ".into()),
             rules: vec![
-                HighlightRule { name: "prompt".into(), scope: RuleScope::Prompt, pattern: r"^user@host:".into(), fg: None, bg: None, bold: false },
-                HighlightRule { name: "command".into(), scope: RuleScope::Command, pattern: r"^sudo".into(), fg: None, bg: None, bold: false },
-                HighlightRule { name: "output".into(), scope: RuleScope::Output, pattern: r"ERROR".into(), fg: None, bg: None, bold: false },
+                HighlightRule {
+                    name: "prompt".into(),
+                    scope: RuleScope::Prompt,
+                    pattern: r"^user@host:".into(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                },
+                HighlightRule {
+                    name: "command".into(),
+                    scope: RuleScope::Command,
+                    pattern: r"^sudo".into(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                },
+                HighlightRule {
+                    name: "output".into(),
+                    scope: RuleScope::Output,
+                    pattern: r"ERROR".into(),
+                    fg: None,
+                    bg: None,
+                    bold: false,
+                },
             ],
         };
-        let lines = vec!["user@host:$ sudo reboot".into(), "ERROR: service stopped".into()];
+        let lines = vec![
+            "user@host:$ sudo reboot".into(),
+            "ERROR: service stopped".into(),
+        ];
         let matches = match_rule_sets(&[set], &lines).unwrap();
-        assert!(matches.iter().any(|item| item.rule_name == "prompt" && item.line == 0));
-        assert!(matches.iter().any(|item| item.rule_name == "command" && item.line == 0));
-        assert!(matches.iter().any(|item| item.rule_name == "output" && item.line == 1));
-        assert!(!matches.iter().any(|item| item.rule_name == "output" && item.line == 0));
+        assert!(
+            matches
+                .iter()
+                .any(|item| item.rule_name == "prompt" && item.line == 0)
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|item| item.rule_name == "command" && item.line == 0)
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|item| item.rule_name == "output" && item.line == 1)
+        );
+        assert!(
+            !matches
+                .iter()
+                .any(|item| item.rule_name == "output" && item.line == 0)
+        );
     }
 
     #[test]
     fn list_reports_invalid_files_without_failing() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ok.toml"), "name = \"ok\"\n").unwrap();
-        fs::write(dir.path().join("bad.toml"), "name = \"bad\"\n[[rule]]\nname = \"x\"\npattern = \"(\"\n").unwrap();
+        fs::write(
+            dir.path().join("bad.toml"),
+            "name = \"bad\"\n[[rule]]\nname = \"x\"\npattern = \"(\"\n",
+        )
+        .unwrap();
         let status = list(dir.path()).unwrap();
         assert_eq!(status.len(), 2);
         assert!(status.iter().any(|s| s.name == "ok" && s.valid));

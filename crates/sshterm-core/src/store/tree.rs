@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::vault::{Connection, TreeNode, DEFAULT_FOLDER_ID};
+use crate::vault::{Connection, DEFAULT_FOLDER_ID, TreeNode};
 
 pub const DEFAULT_FOLDER_NAME: &str = "Connections";
 
@@ -20,7 +20,10 @@ pub fn new_id(prefix: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{prefix}_{nanos:x}_{:x}", ID_COUNTER.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{prefix}_{nanos:x}_{:x}",
+        ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,7 +54,10 @@ pub fn reconcile(tree: &mut Vec<TreeNode>, connections: &BTreeMap<String, Connec
         return changed;
     }
     missing.sort_by(|a, b| {
-        connections[a].name.cmp(&connections[b].name).then_with(|| a.cmp(b))
+        connections[a]
+            .name
+            .cmp(&connections[b].name)
+            .then_with(|| a.cmp(b))
     });
     let root = ensure_default_folder(tree);
     for id in missing {
@@ -83,9 +89,8 @@ fn prune(
 }
 
 fn ensure_default_folder(tree: &mut Vec<TreeNode>) -> &mut Vec<TreeNode> {
-    let is_default = |n: &TreeNode| {
-        matches!(n, TreeNode::Folder { id, .. } if id == DEFAULT_FOLDER_ID)
-    };
+    let is_default =
+        |n: &TreeNode| matches!(n, TreeNode::Folder { id, .. } if id == DEFAULT_FOLDER_ID);
     if !tree.iter().any(is_default) {
         tree.push(TreeNode::Folder {
             id: DEFAULT_FOLDER_ID.into(),
@@ -102,7 +107,6 @@ fn ensure_default_folder(tree: &mut Vec<TreeNode>) -> &mut Vec<TreeNode> {
     }
 }
 
-
 /// Resolve effective M6b rule sets for a connection. Folder rule sets accumulate
 /// from the root toward the connection, preserving order and removing duplicates.
 /// A non-empty connection assignment is an explicit override of folder inheritance.
@@ -114,8 +118,14 @@ pub fn resolve_highlight_rules(
     fn visit(nodes: &[TreeNode], connection_id: &str, inherited: &[String]) -> Option<Vec<String>> {
         for node in nodes {
             match node {
-                TreeNode::Connection { id } if id == connection_id => return Some(inherited.to_vec()),
-                TreeNode::Folder { children, highlight, .. } => {
+                TreeNode::Connection { id } if id == connection_id => {
+                    return Some(inherited.to_vec());
+                }
+                TreeNode::Folder {
+                    children,
+                    highlight,
+                    ..
+                } => {
                     let mut next = inherited.to_vec();
                     for rule_set in highlight {
                         if !next.contains(rule_set) {
@@ -133,40 +143,64 @@ pub fn resolve_highlight_rules(
     }
 
     let inherited = visit(tree, connection_id, &[])?;
-    Some(if connection_rules.is_empty() { inherited } else { connection_rules.to_vec() })
+    Some(if connection_rules.is_empty() {
+        inherited
+    } else {
+        connection_rules.to_vec()
+    })
 }
 
-
 /// Resolve a connection color from its explicit value or nearest colored ancestor folder.
-pub fn resolve_identity_color(tree: &[TreeNode], connection_id: &str, explicit: Option<&str>) -> Option<String> {
+pub fn resolve_identity_color(
+    tree: &[TreeNode],
+    connection_id: &str,
+    explicit: Option<&str>,
+) -> Option<String> {
     fn visit(nodes: &[TreeNode], id: &str, inherited: Option<&str>) -> Option<String> {
         for node in nodes {
             match node {
-                TreeNode::Connection { id: found } if found == id => return inherited.map(str::to_string),
-                TreeNode::Folder { children, color, .. } => {
-                    if let Some(found) = visit(children, id, color.as_deref().or(inherited)) { return Some(found); }
+                TreeNode::Connection { id: found } if found == id => {
+                    return inherited.map(str::to_string);
+                }
+                TreeNode::Folder {
+                    children, color, ..
+                } => {
+                    if let Some(found) = visit(children, id, color.as_deref().or(inherited)) {
+                        return Some(found);
+                    }
                 }
                 _ => {}
             }
         }
         None
     }
-    explicit.map(str::to_string).or_else(|| visit(tree, connection_id, None))
+    explicit
+        .map(str::to_string)
+        .or_else(|| visit(tree, connection_id, None))
 }
 
 pub fn set_folder_color(nodes: &mut [TreeNode], id: &str, color: Option<String>) -> bool {
-    let Some(node) = folder_mut(nodes, id) else { return false };
+    let Some(node) = folder_mut(nodes, id) else {
+        return false;
+    };
     match node {
-        TreeNode::Folder { color: current, .. } => { *current = color; true }
+        TreeNode::Folder { color: current, .. } => {
+            *current = color;
+            true
+        }
         TreeNode::Connection { .. } => false,
     }
 }
 
 /// Replace the rule-set assignments on one folder without disturbing its children.
 pub fn set_folder_highlight(nodes: &mut [TreeNode], id: &str, highlight: Vec<String>) -> bool {
-    let Some(node) = folder_mut(nodes, id) else { return false };
+    let Some(node) = folder_mut(nodes, id) else {
+        return false;
+    };
     match node {
-        TreeNode::Folder { highlight: current, .. } => {
+        TreeNode::Folder {
+            highlight: current, ..
+        } => {
             *current = highlight;
             true
         }
@@ -189,7 +223,12 @@ pub fn parent_of(nodes: &[TreeNode], id: &str) -> Option<Option<String>> {
             if node.id() == id {
                 return Some(parent.map(str::to_string));
             }
-            if let TreeNode::Folder { id: folder, children, .. } = node {
+            if let TreeNode::Folder {
+                id: folder,
+                children,
+                ..
+            } = node
+            {
                 if let Some(found) = walk(children, id, Some(folder)) {
                     return Some(found);
                 }
@@ -316,9 +355,7 @@ pub fn delete_folder(
     let (direct_children, ids) = {
         let node = folder_mut(tree, id).ok_or("folder_not_found")?;
         match node {
-            TreeNode::Folder { children, .. } => {
-                (children.len(), collect_connections(children))
-            }
+            TreeNode::Folder { children, .. } => (children.len(), collect_connections(children)),
             _ => return Err("folder_not_found"),
         }
     };
@@ -358,8 +395,7 @@ pub fn move_node(
         }
     }
     let node = take_node(tree, id).ok_or("node_not_found")?;
-    let children = folder_children(tree, parent_id)
-        .ok_or("folder_not_found")?;
+    let children = folder_children(tree, parent_id).ok_or("folder_not_found")?;
     let at = index.min(children.len());
     children.insert(at, node);
     Ok(())
@@ -399,7 +435,9 @@ pub fn link(tree: &mut Vec<TreeNode>, conn_id: &str, parent_id: Option<&str>) {
     if contains_id(tree, conn_id) {
         return;
     }
-    let node = TreeNode::Connection { id: conn_id.to_string() };
+    let node = TreeNode::Connection {
+        id: conn_id.to_string(),
+    };
     match parent_id {
         // Without an explicit destination, new and imported connections go
         // into the default folder instead of floating at the root level.
@@ -432,11 +470,11 @@ pub fn ensure_path(
                 return (None, created);
             };
             children.iter().find_map(|node| match node {
-                TreeNode::Folder { id, name: current_name, .. }
-                    if current_name.eq_ignore_ascii_case(name) =>
-                {
-                    Some(id.clone())
-                }
+                TreeNode::Folder {
+                    id,
+                    name: current_name,
+                    ..
+                } if current_name.eq_ignore_ascii_case(name) => Some(id.clone()),
                 _ => None,
             })
         };
@@ -452,7 +490,7 @@ pub fn ensure_path(
                     name: name.to_string(),
                     children: Vec::new(),
                     highlight: Vec::new(),
-            color: None,
+                    color: None,
                 });
                 created += 1;
                 current = Some(id);
@@ -463,11 +501,7 @@ pub fn ensure_path(
 }
 
 pub fn paths(tree: &[TreeNode]) -> BTreeMap<String, Vec<String>> {
-    fn walk(
-        nodes: &[TreeNode],
-        prefix: &mut Vec<String>,
-        out: &mut BTreeMap<String, Vec<String>>,
-    ) {
+    fn walk(nodes: &[TreeNode], prefix: &mut Vec<String>, out: &mut BTreeMap<String, Vec<String>>) {
         for node in nodes {
             match node {
                 TreeNode::Connection { id } => {
@@ -537,48 +571,95 @@ mod tests {
     }
 
     fn folder(id: &str, name: &str, children: Vec<TreeNode>) -> TreeNode {
-        TreeNode::Folder { id: id.into(), name: name.into(), children, highlight: Vec::new(), color: None }
+        TreeNode::Folder {
+            id: id.into(),
+            name: name.into(),
+            children,
+            highlight: Vec::new(),
+            color: None,
+        }
     }
 
     fn link_to(id: &str) -> TreeNode {
         TreeNode::Connection { id: id.into() }
     }
 
-
-    fn folder_with_rules(id: &str, name: &str, highlight: Vec<String>, children: Vec<TreeNode>) -> TreeNode {
-        TreeNode::Folder { id: id.into(), name: name.into(), children, highlight, color: None }
+    fn folder_with_rules(
+        id: &str,
+        name: &str,
+        highlight: Vec<String>,
+        children: Vec<TreeNode>,
+    ) -> TreeNode {
+        TreeNode::Folder {
+            id: id.into(),
+            name: name.into(),
+            children,
+            highlight,
+            color: None,
+        }
     }
-
 
     #[test]
     fn identity_colors_inherit_from_nearest_folder_and_allow_connection_override() {
         let mut tree = vec![folder(
-            "root", "Root",
+            "root",
+            "Root",
             vec![folder("nested", "Nested", vec![link_to("c1")])],
         )];
         assert_eq!(resolve_identity_color(&tree, "c1", None), None);
         assert!(set_folder_color(&mut tree, "root", Some("#336699".into())));
-        assert_eq!(resolve_identity_color(&tree, "c1", None).as_deref(), Some("#336699"));
-        assert!(set_folder_color(&mut tree, "nested", Some("#993366".into())));
-        assert_eq!(resolve_identity_color(&tree, "c1", None).as_deref(), Some("#993366"));
-        assert_eq!(resolve_identity_color(&tree, "c1", Some("#228844")).as_deref(), Some("#228844"));
+        assert_eq!(
+            resolve_identity_color(&tree, "c1", None).as_deref(),
+            Some("#336699")
+        );
+        assert!(set_folder_color(
+            &mut tree,
+            "nested",
+            Some("#993366".into())
+        ));
+        assert_eq!(
+            resolve_identity_color(&tree, "c1", None).as_deref(),
+            Some("#993366")
+        );
+        assert_eq!(
+            resolve_identity_color(&tree, "c1", Some("#228844")).as_deref(),
+            Some("#228844")
+        );
         assert!(set_folder_color(&mut tree, "nested", None));
-        assert_eq!(resolve_identity_color(&tree, "c1", None).as_deref(), Some("#336699"));
-        assert!(!set_folder_color(&mut tree, "missing", Some("#ffffff".into())));
+        assert_eq!(
+            resolve_identity_color(&tree, "c1", None).as_deref(),
+            Some("#336699")
+        );
+        assert!(!set_folder_color(
+            &mut tree,
+            "missing",
+            Some("#ffffff".into())
+        ));
     }
 
     #[test]
     fn set_folder_highlight_changes_only_the_requested_folder() {
         let mut tree = vec![folder(
-            "root", "Root",
+            "root",
+            "Root",
             vec![folder("nested", "Nested", vec![link_to("c1")])],
         )];
-        assert!(set_folder_highlight(&mut tree, "nested", vec!["linux".into()]));
+        assert!(set_folder_highlight(
+            &mut tree,
+            "nested",
+            vec!["linux".into()]
+        ));
         match &tree[0] {
-            TreeNode::Folder { highlight, children, .. } => {
+            TreeNode::Folder {
+                highlight,
+                children,
+                ..
+            } => {
                 assert!(highlight.is_empty());
                 match &children[0] {
-                    TreeNode::Folder { highlight, .. } => assert_eq!(highlight, &vec!["linux".to_string()]),
+                    TreeNode::Folder { highlight, .. } => {
+                        assert_eq!(highlight, &vec!["linux".to_string()])
+                    }
                     _ => panic!("expected nested folder"),
                 }
             }
@@ -590,9 +671,13 @@ mod tests {
     #[test]
     fn folder_highlight_rules_inherit_and_connection_rules_override() {
         let tree = vec![folder_with_rules(
-            "root", "Root", vec!["linux".into(), "common".into()],
+            "root",
+            "Root",
+            vec!["linux".into(), "common".into()],
             vec![folder_with_rules(
-                "nested", "Nested", vec!["network".into(), "common".into()],
+                "nested",
+                "Nested",
+                vec!["network".into(), "common".into()],
                 vec![link_to("c1")],
             )],
         )];
@@ -609,26 +694,38 @@ mod tests {
 
     #[test]
     fn reconcile_wraps_a_flat_vault_into_one_folder() {
-        let connections = map(vec![conn("c1", "pgw-01", "10.0.0.5"), conn("c2", "db-01", "10.0.0.6")]);
+        let connections = map(vec![
+            conn("c1", "pgw-01", "10.0.0.5"),
+            conn("c2", "db-01", "10.0.0.6"),
+        ]);
         let mut tree = Vec::new();
         assert!(reconcile(&mut tree, &connections));
         assert_eq!(tree.len(), 1);
         match &tree[0] {
-            TreeNode::Folder { id, name, children, .. } => {
+            TreeNode::Folder {
+                id, name, children, ..
+            } => {
                 assert_eq!(id, DEFAULT_FOLDER_ID);
                 assert_eq!(name, DEFAULT_FOLDER_NAME);
                 assert_eq!(children.len(), 2);
             }
             _ => panic!("expected a root folder"),
         }
-        assert!(!reconcile(&mut tree, &connections), "reconcile is idempotent");
+        assert!(
+            !reconcile(&mut tree, &connections),
+            "reconcile is idempotent"
+        );
     }
 
     #[test]
     fn reconcile_drops_orphans_and_duplicates() {
         let connections = map(vec![conn("c1", "pgw-01", "10.0.0.5")]);
         let mut tree = vec![
-            folder("f1", "A", vec![link_to("c1"), link_to("c1"), link_to("gone")]),
+            folder(
+                "f1",
+                "A",
+                vec![link_to("c1"), link_to("c1"), link_to("gone")],
+            ),
             folder("f2", "B", vec![]),
         ];
         assert!(reconcile(&mut tree, &connections));
@@ -657,7 +754,10 @@ mod tests {
             vec![folder("f2", "Edge", vec![link_to("c1")]), link_to("c2")],
         )];
         assert_eq!(move_node(&mut tree, "f1", Some("f2"), 0), Err("cycle"));
-        assert_eq!(move_node(&mut tree, "c2", Some("missing"), 0), Err("folder_not_found"));
+        assert_eq!(
+            move_node(&mut tree, "c2", Some("missing"), 0),
+            Err("folder_not_found")
+        );
         assert_eq!(paths(&tree)["c1"], vec!["Production", "Edge"]);
         assert_eq!(paths(&tree)["c2"], vec!["Production"]);
         match &tree[0] {
@@ -689,12 +789,18 @@ mod tests {
             "Production",
             vec![folder("f2", "Edge", vec![link_to("c1")]), link_to("c2")],
         )];
-        assert_eq!(delete_folder(&mut tree, "f1", false), Err("folder_not_empty"));
+        assert_eq!(
+            delete_folder(&mut tree, "f1", false),
+            Err("folder_not_empty")
+        );
         assert!(contains_id(&tree, "f1"));
         let ids = delete_folder(&mut tree, "f1", true).unwrap();
         assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()]);
         assert!(tree.is_empty());
-        assert_eq!(delete_folder(&mut tree, "f1", true), Err("folder_not_found"));
+        assert_eq!(
+            delete_folder(&mut tree, "f1", true),
+            Err("folder_not_found")
+        );
     }
 
     #[test]
@@ -712,7 +818,10 @@ mod tests {
             upsert_folder(&mut tree, None, Some("nope".to_string()), "X".into()),
             Err("folder_not_found")
         );
-        assert_eq!(upsert_folder(&mut tree, None, None, "  ".into()), Err("bad_name"));
+        assert_eq!(
+            upsert_folder(&mut tree, None, None, "  ".into()),
+            Err("bad_name")
+        );
     }
 
     #[test]
@@ -775,7 +884,11 @@ mod tests {
     #[test]
     fn parent_of_distinguishes_root_from_missing() {
         let tree = vec![
-            folder("f1", "Production", vec![folder("f2", "Edge", vec![link_to("c1")])]),
+            folder(
+                "f1",
+                "Production",
+                vec![folder("f2", "Edge", vec![link_to("c1")])],
+            ),
             link_to("c2"),
         ];
         assert_eq!(parent_of(&tree, "c1"), Some(Some("f2".into())));
@@ -790,7 +903,10 @@ mod tests {
         let tree = vec![folder(
             "f1",
             "Production",
-            vec![folder("f2", "Edge", vec![link_to("c1"), link_to("c2")]), link_to("c3")],
+            vec![
+                folder("f2", "Edge", vec![link_to("c1"), link_to("c2")]),
+                link_to("c3"),
+            ],
         )];
         assert_eq!(folder_connection_count(&tree, "f1"), Some(3));
         assert_eq!(folder_connection_count(&tree, "f2"), Some(2));

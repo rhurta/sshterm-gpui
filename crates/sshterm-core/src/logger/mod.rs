@@ -153,7 +153,10 @@ pub enum DebugEvent {
         cell_height: f32,
     },
     /// The error line was shown or cleared. Only the state is recorded.
-    TerminalErrorLine { pane: u64, present: bool },
+    TerminalErrorLine {
+        pane: u64,
+        present: bool,
+    },
     /// A left press that starts a selection: where the pointer was, and the
     /// cell and grid line the code mapped it to (`terminal.select.start`).
     TerminalSelectStart {
@@ -168,9 +171,19 @@ pub enum DebugEvent {
         /// Offset of the painted rows from the terminal top; NaN if unknown.
         lines_offset_y: f32,
     },
-    TerminalPrepaintSummary { interval_ms: u64, frames: u64, dimension_changes: u64 },
-    TerminalLinkActivated { kind: &'static str },
-    TerminalOpacityApplied { persisted_percent: u8, effective_percent: u8, backdrop_active: bool },
+    TerminalPrepaintSummary {
+        interval_ms: u64,
+        frames: u64,
+        dimension_changes: u64,
+    },
+    TerminalLinkActivated {
+        kind: &'static str,
+    },
+    TerminalOpacityApplied {
+        persisted_percent: u8,
+        effective_percent: u8,
+        backdrop_active: bool,
+    },
     /// One `on_key_down` the terminal received. Logged only to diagnose native
     /// text input, so it can contain typed characters (see the module docs).
     InputKeyDown {
@@ -190,7 +203,9 @@ pub enum DebugEvent {
         ime_marked: bool,
     },
     /// A platform composition update (`replace_and_mark_text_in_range`).
-    InputReplaceAndMark { new_text: String },
+    InputReplaceAndMark {
+        new_text: String,
+    },
     /// Focus transitions for the scrollback-search child input. No query text is recorded.
     SearchInputFocus {
         source: &'static str,
@@ -204,7 +219,9 @@ pub enum DebugEvent {
         terminal_focused: bool,
     },
     /// Only the query length is recorded, never its contents.
-    SearchInputChange { chars: usize },
+    SearchInputChange {
+        chars: usize,
+    },
     /// Effective modifyOtherKeys state as the terminal enters or leaves the alternate screen.
     TerminalKeyboardMode {
         source: &'static str,
@@ -297,7 +314,14 @@ impl DebugEvent {
                 "terminal.cell.measure pane={pane} count={count} font={font_family:?} font_size={font_size:.1} scale_factor={scale_factor:.2} width={measured_width:.3} ascent={ascent:.3} descent={descent:.3} line_height_setting={line_height_setting:.2} raw_height={:.3} cell={cell_width:.3}x{cell_height:.3}",
                 (ascent + descent) * line_height_setting
             ),
-            Self::TerminalGridResize { pane, old_cols, old_rows, cols, rows, cell_height } => format!(
+            Self::TerminalGridResize {
+                pane,
+                old_cols,
+                old_rows,
+                cols,
+                rows,
+                cell_height,
+            } => format!(
                 "terminal.grid.resize pane={pane} from={old_cols}x{old_rows} to={cols}x{rows} cell_height={cell_height:.2}"
             ),
             Self::TerminalErrorLine { pane, present } => {
@@ -316,9 +340,21 @@ impl DebugEvent {
             } => format!(
                 "terminal.select.start pane={pane} rel={rel_x:.1},{rel_y:.1} cell_line={cell_line} cell_column={cell_column} display_offset={display_offset} grid_line={grid_line} cell_height={cell_height:.2} lines_offset_y={lines_offset_y:.2}"
             ),
-            Self::TerminalPrepaintSummary { interval_ms, frames, dimension_changes } => format!("terminal.prepaint.summary interval_ms={interval_ms} frames={frames} dimension_changes={dimension_changes}"),
+            Self::TerminalPrepaintSummary {
+                interval_ms,
+                frames,
+                dimension_changes,
+            } => format!(
+                "terminal.prepaint.summary interval_ms={interval_ms} frames={frames} dimension_changes={dimension_changes}"
+            ),
             Self::TerminalLinkActivated { kind } => format!("terminal.link.activate kind={kind}"),
-            Self::TerminalOpacityApplied { persisted_percent, effective_percent, backdrop_active } => format!("terminal.opacity.apply persisted_percent={persisted_percent} effective_percent={effective_percent} backdrop_active={backdrop_active}"),
+            Self::TerminalOpacityApplied {
+                persisted_percent,
+                effective_percent,
+                backdrop_active,
+            } => format!(
+                "terminal.opacity.apply persisted_percent={persisted_percent} effective_percent={effective_percent} backdrop_active={backdrop_active}"
+            ),
             Self::InputKeyDown {
                 key,
                 key_char,
@@ -331,7 +367,11 @@ impl DebugEvent {
             } => format!(
                 "input.key.down key={key:?} key_char={key_char:?} prefer_character_input={prefer_character_input} ctrl={control} alt={alt} shift={shift} platform={platform} fn={function}"
             ),
-            Self::InputReplaceText { range, text, ime_marked } => format!(
+            Self::InputReplaceText {
+                range,
+                text,
+                ime_marked,
+            } => format!(
                 "input.replace_text range={} text={text:?} ime_marked={ime_marked}",
                 match range {
                     Some((start, end)) => format!("{start}..{end}"),
@@ -341,19 +381,37 @@ impl DebugEvent {
             Self::InputReplaceAndMark { new_text } => {
                 format!("input.replace_and_mark text={new_text:?}")
             }
-            Self::SearchInputFocus { source, search_focused, terminal_focused } => format!(
+            Self::SearchInputFocus {
+                source,
+                search_focused,
+                terminal_focused,
+            } => format!(
                 "search.input.focus source={source} search_focused={search_focused} terminal_focused={terminal_focused}"
             ),
-            Self::SearchKeyRouting { key, search_focused, terminal_focused } => format!(
+            Self::SearchKeyRouting {
+                key,
+                search_focused,
+                terminal_focused,
+            } => format!(
                 "search.key.route key={key:?} search_focused={search_focused} terminal_focused={terminal_focused}"
             ),
             Self::SearchInputChange { chars } => format!("search.input.change chars={chars}"),
-            Self::TerminalKeyboardMode { source, level, alternate_screen } => format!(
+            Self::TerminalKeyboardMode {
+                source,
+                level,
+                alternate_screen,
+            } => format!(
                 "terminal.keyboard.mode source={source} modify_other_keys={level} alternate_screen={alternate_screen}"
             ),
             Self::TerminalKeyEncoding {
-                key, control, alt, alternate_screen, modify_other_keys,
-                kitty_disambiguation, kitty_report_all, bytes_hex,
+                key,
+                control,
+                alt,
+                alternate_screen,
+                modify_other_keys,
+                kitty_disambiguation,
+                kitty_report_all,
+                bytes_hex,
             } => format!(
                 "terminal.key.encode key={key:?} ctrl={control} alt={alt} alternate_screen={alternate_screen} modify_other_keys={modify_other_keys} kitty_disambiguation={kitty_disambiguation} kitty_report_all={kitty_report_all} bytes={bytes_hex}"
             ),
@@ -465,7 +523,11 @@ fn debug_logging_enabled() -> bool {
         _ => {
             let enabled = Config::load(&paths::config_path()).debug_logging;
             DEBUG_LOGGING.store(
-                if enabled { DEBUG_LOGGING_ON } else { DEBUG_LOGGING_OFF },
+                if enabled {
+                    DEBUG_LOGGING_ON
+                } else {
+                    DEBUG_LOGGING_OFF
+                },
                 Ordering::Relaxed,
             );
             enabled
@@ -477,7 +539,11 @@ fn debug_logging_enabled() -> bool {
 /// keystroke observes the Settings toggle without re-reading `config.toml`.
 pub fn set_debug_logging(enabled: bool) {
     DEBUG_LOGGING.store(
-        if enabled { DEBUG_LOGGING_ON } else { DEBUG_LOGGING_OFF },
+        if enabled {
+            DEBUG_LOGGING_ON
+        } else {
+            DEBUG_LOGGING_OFF
+        },
         Ordering::Relaxed,
     );
 }
@@ -507,9 +573,7 @@ fn append_debug_event_in(dir: &Path, event: DebugEvent) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     set_private_file_permissions(&mut options);
-    let mut file = options
-        .open(&path)
-        .map_err(|error| error.to_string())?;
+    let mut file = options.open(&path).map_err(|error| error.to_string())?;
     writeln!(file, "{timestamp} {}", event.as_line()).map_err(|error| error.to_string())
 }
 
@@ -679,8 +743,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
-        let _logger =
-            SessionLogger::open_in(dir.path(), "server", "h", "u", &cfg(LogMode::Screen));
+        let _logger = SessionLogger::open_in(dir.path(), "server", "h", "u", &cfg(LogMode::Screen));
         let path = fs::read_dir(dir.path())
             .unwrap()
             .next()
@@ -801,7 +864,10 @@ mod tests {
                 }
             };
         let base = metrics(100, 0, 600.0, 33);
-        assert_eq!(metrics_key(&base), metrics_key(&metrics(140, 40, 600.0, 33)));
+        assert_eq!(
+            metrics_key(&base),
+            metrics_key(&metrics(140, 40, 600.0, 33))
+        );
         assert_ne!(metrics_key(&base), metrics_key(&metrics(100, 0, 580.0, 32)));
         assert_ne!(
             metrics_key(&DebugEvent::LayoutBounds {
@@ -944,7 +1010,9 @@ mod tests {
         .unwrap();
         append_debug_event_in(
             dir.path(),
-            DebugEvent::InputReplaceAndMark { new_text: "か".into() },
+            DebugEvent::InputReplaceAndMark {
+                new_text: "か".into(),
+            },
         )
         .unwrap();
         let log = fs::read_to_string(dir.path().join("debug.log")).unwrap();

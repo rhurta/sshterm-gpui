@@ -504,7 +504,9 @@ impl SftpPanel {
                     // LIST on a file fails, so list its parent and select it.
                     if let Some((parent, name)) = path.as_deref().and_then(remote_file_parent) {
                         match manager.list(&session_id, Some(parent)).await {
-                            Ok(directory) if directory.entries.iter().any(|entry| entry.name == name) => {
+                            Ok(directory)
+                                if directory.entries.iter().any(|entry| entry.name == name) =>
+                            {
                                 Ok((directory, Some(name)))
                             }
                             _ => Err(original_error),
@@ -533,7 +535,9 @@ impl SftpPanel {
                             panel.remote.anchor = None;
                             panel.remote.cursor = None;
                             if let Some(name) = selected_name {
-                                if let Some(row) = panel.remote.rows.iter().find(|row| row.name == name) {
+                                if let Some(row) =
+                                    panel.remote.rows.iter().find(|row| row.name == name)
+                                {
                                     panel.remote.selected.insert(row.path.clone());
                                     panel.remote.anchor = Some(row.path.clone());
                                     panel.remote.cursor = Some(row.path.clone());
@@ -820,7 +824,11 @@ impl SftpPanel {
                 .id("sftp-conflict-list")
                 .overflow_y_scroll();
             for name in conflicts.iter().take(10) {
-                list = list.child(div().text_size(px(theme::text::CONTROL)).child(name.clone()));
+                list = list.child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .child(name.clone()),
+                );
             }
             if conflicts.len() > 10 {
                 list = list.child(
@@ -1034,7 +1042,11 @@ impl SftpPanel {
                 .id("sftp-delete-list")
                 .overflow_y_scroll();
             for path in targets.iter().take(10) {
-                list = list.child(div().text_size(px(theme::text::CONTROL)).child(path.clone()));
+                list = list.child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .child(path.clone()),
+                );
             }
             if targets.len() > 10 {
                 list = list.child(
@@ -1444,12 +1456,14 @@ impl SftpPanel {
                                             .size(px(theme::ICON_ROW))
                                             .text_color(icon_color),
                                     )
-                                    .child(v_flex().flex_1().min_w_0().child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(theme::text::CONTROL))
-                                            .child(row.name.clone()),
-                                    ))
+                                    .child(
+                                        v_flex().flex_1().min_w_0().child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(theme::text::CONTROL))
+                                                .child(row.name.clone()),
+                                        ),
+                                    )
                                     .child(
                                         div()
                                             .w(px(70.))
@@ -1656,8 +1670,7 @@ impl SftpPanel {
                                 });
                             }
                             "left" => {
-                                let _ = key_panel
-                                    .update(cx, |panel, cx| panel.go_up(which, cx));
+                                let _ = key_panel.update(cx, |panel, cx| panel.go_up(which, cx));
                             }
                             "right" => {
                                 let _ = key_panel
@@ -2055,14 +2068,16 @@ impl Render for SftpPanel {
                     .child(
                         resizable_panel().child(
                             h_resizable("sftp-panes")
-                                .child(
-                                    resizable_panel()
-                                        .child(self.pane_view(Which::Local, window, cx)),
-                                )
-                                .child(
-                                    resizable_panel()
-                                        .child(self.pane_view(Which::Remote, window, cx)),
-                                ),
+                                .child(resizable_panel().child(self.pane_view(
+                                    Which::Local,
+                                    window,
+                                    cx,
+                                )))
+                                .child(resizable_panel().child(self.pane_view(
+                                    Which::Remote,
+                                    window,
+                                    cx,
+                                ))),
                         ),
                     )
                     .child(
@@ -2083,9 +2098,18 @@ mod remote_path_tests {
 
     #[test]
     fn remote_file_parent_splits_posix_paths() {
-        assert_eq!(remote_file_parent("/var/log/app.log"), Some(("/var/log".into(), "app.log".into())));
-        assert_eq!(remote_file_parent("/README.md"), Some(("/".into(), "README.md".into())));
-        assert_eq!(remote_file_parent("relative.txt"), Some((".".into(), "relative.txt".into())));
+        assert_eq!(
+            remote_file_parent("/var/log/app.log"),
+            Some(("/var/log".into(), "app.log".into()))
+        );
+        assert_eq!(
+            remote_file_parent("/README.md"),
+            Some(("/".into(), "README.md".into()))
+        );
+        assert_eq!(
+            remote_file_parent("relative.txt"),
+            Some((".".into(), "relative.txt".into()))
+        );
         assert_eq!(remote_file_parent("/var/log/"), None);
         assert_eq!(remote_file_parent("/var/log/.."), None);
     }

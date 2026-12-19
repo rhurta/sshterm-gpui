@@ -43,11 +43,15 @@ impl From<&Connection> for ConnectionSummary {
             user: c.user.clone(),
             jump: c.jump.clone(),
             jump_disabled: c.jump_disabled.clone(),
-            tunnel_count: c.tunnels.iter().filter(|t| match t {
-                Tunnel::Local { enabled, .. }
-                | Tunnel::Remote { enabled, .. }
-                | Tunnel::Dynamic { enabled, .. } => *enabled,
-            }).count(),
+            tunnel_count: c
+                .tunnels
+                .iter()
+                .filter(|t| match t {
+                    Tunnel::Local { enabled, .. }
+                    | Tunnel::Remote { enabled, .. }
+                    | Tunnel::Dynamic { enabled, .. } => *enabled,
+                })
+                .count(),
             tunnels: c.tunnels.clone(),
             protected: c.protected,
             identity_color: c.identity_color.clone(),
@@ -63,7 +67,11 @@ pub fn conn_list(vault: &Vault) -> Vec<ConnectionSummary> {
         .values()
         .map(|connection| {
             let mut summary = ConnectionSummary::from(connection);
-            summary.identity_color = tree::resolve_identity_color(&vault.data.tree, &connection.id, connection.identity_color.as_deref());
+            summary.identity_color = tree::resolve_identity_color(
+                &vault.data.tree,
+                &connection.id,
+                connection.identity_color.as_deref(),
+            );
             summary
         })
         .collect();
@@ -100,9 +108,9 @@ pub fn valid_address(user: &str, host: &str) -> bool {
 fn valid_jump_user(user: &str) -> bool {
     !user.is_empty()
         && !user.starts_with('-')
-        && user.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '\\')
-        })
+        && user
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '\\'))
 }
 
 /// Resolves the configured jump hosts into the exact OpenSSH traversal order.
@@ -113,7 +121,9 @@ pub fn resolve_jump_chain(
     connections: &std::collections::BTreeMap<String, Connection>,
     connection_id: &str,
 ) -> Result<Vec<Connection>, &'static str> {
-    let target = connections.get(connection_id).ok_or("connection_not_found")?;
+    let target = connections
+        .get(connection_id)
+        .ok_or("connection_not_found")?;
     fn append(
         connections: &std::collections::BTreeMap<String, Connection>,
         root_id: &str,
@@ -152,7 +162,11 @@ pub fn resolve_jump_chain(
     let mut active = std::collections::HashSet::new();
     let mut included = std::collections::HashSet::new();
     for hop_id in &target.jump {
-        if target.jump_disabled.iter().any(|disabled| disabled == hop_id) {
+        if target
+            .jump_disabled
+            .iter()
+            .any(|disabled| disabled == hop_id)
+        {
             continue;
         }
         append(
@@ -218,7 +232,9 @@ fn normalize_endpoint(value: &str, allow_port_only: bool) -> Result<String, &'st
         let tail = bracketed[end + 1..]
             .strip_prefix(':')
             .ok_or("tunnel_bad_endpoint")?;
-        let ip = host.parse::<std::net::IpAddr>().map_err(|_| "tunnel_bad_endpoint")?;
+        let ip = host
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| "tunnel_bad_endpoint")?;
         if !ip.is_ipv6() {
             return Err("tunnel_bad_endpoint");
         }
@@ -226,9 +242,9 @@ fn normalize_endpoint(value: &str, allow_port_only: bool) -> Result<String, &'st
     } else {
         let (host, port) = value.split_once(':').ok_or("tunnel_bad_endpoint")?;
         if host.is_empty()
-            || host.chars().any(|ch| {
-                !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '-' | '_')
-            })
+            || host
+                .chars()
+                .any(|ch| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '-' | '_'))
             || host.starts_with('-')
         {
             return Err("tunnel_bad_endpoint");
@@ -239,7 +255,9 @@ fn normalize_endpoint(value: &str, allow_port_only: bool) -> Result<String, &'st
     if port_text.is_empty() || port_text.contains(':') {
         return Err("tunnel_bad_endpoint");
     }
-    let port = port_text.parse::<u16>().map_err(|_| "tunnel_bad_endpoint")?;
+    let port = port_text
+        .parse::<u16>()
+        .map_err(|_| "tunnel_bad_endpoint")?;
     if port == 0 {
         return Err("tunnel_bad_endpoint");
     }
@@ -251,7 +269,12 @@ fn normalize_tunnels(tunnels: &mut [Tunnel]) -> Result<(), &'static str> {
     let mut listeners = std::collections::HashSet::<(&str, String)>::new();
     for tunnel in tunnels {
         match tunnel {
-            Tunnel::Local { bind, dest, enabled, .. } => {
+            Tunnel::Local {
+                bind,
+                dest,
+                enabled,
+                ..
+            } => {
                 if !*enabled {
                     continue;
                 }
@@ -271,7 +294,12 @@ fn normalize_tunnels(tunnels: &mut [Tunnel]) -> Result<(), &'static str> {
                     return Err("tunnel_duplicate_listener");
                 }
             }
-            Tunnel::Remote { bind, dest, enabled, .. } => {
+            Tunnel::Remote {
+                bind,
+                dest,
+                enabled,
+                ..
+            } => {
                 if !*enabled {
                     continue;
                 }
@@ -299,8 +327,14 @@ pub fn resolve_forwards(tunnels: &[Tunnel]) -> Result<Vec<PortForward>, &'static
             | Tunnel::Dynamic { enabled, .. } => *enabled,
         })
         .map(|tunnel| match tunnel {
-            Tunnel::Local { bind, dest, .. } => PortForward::Local { bind, destination: dest },
-            Tunnel::Remote { bind, dest, .. } => PortForward::Remote { bind, destination: dest },
+            Tunnel::Local { bind, dest, .. } => PortForward::Local {
+                bind,
+                destination: dest,
+            },
+            Tunnel::Remote { bind, dest, .. } => PortForward::Remote {
+                bind,
+                destination: dest,
+            },
             Tunnel::Dynamic { bind, .. } => PortForward::Dynamic { bind },
         })
         .collect())
@@ -323,11 +357,16 @@ fn normalize(mut c: Connection) -> Result<Connection, &'static str> {
     // keepalive_secs == 0 is meaningful for ssh (ServerAliveInterval 0 = off),
     // so it is kept as the user typed it. New connections default to 30.
     normalize_tunnels(&mut c.tunnels)?;
-    if c.highlight.len() > 32 || c.highlight.iter().any(|name| name.trim().is_empty() || name.len() > 128) {
+    if c.highlight.len() > 32
+        || c.highlight
+            .iter()
+            .any(|name| name.trim().is_empty() || name.len() > 128)
+    {
         return Err("highlight_bad_assignment");
     }
     let mut seen_highlight = std::collections::HashSet::new();
-    c.highlight.retain(|name| seen_highlight.insert(name.clone()));
+    c.highlight
+        .retain(|name| seen_highlight.insert(name.clone()));
     // Consume a legacy password field if the editor sent one back unchanged.
     c.migrate_legacy();
     c.legacy_password = None;
@@ -351,7 +390,9 @@ fn serialize_export(data: &VaultData) -> Result<Vec<u8>, serde_json::Error> {
 }
 
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().ok_or_else(|| "bad_export_path".to_string())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "bad_export_path".to_string())?;
     if path.exists() {
         return std::fs::canonicalize(path).map_err(|_| "io_error".to_string());
     }
@@ -366,7 +407,8 @@ fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
 fn same_export_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
-        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -412,7 +454,11 @@ fn safe_host_alias(value: &str) -> String {
         }
     }
     let alias = alias.trim_matches('-').to_string();
-    if alias.is_empty() { "connection".into() } else { alias }
+    if alias.is_empty() {
+        "connection".into()
+    } else {
+        alias
+    }
 }
 
 fn host_aliases(data: &VaultData) -> std::collections::BTreeMap<String, String> {
@@ -465,7 +511,8 @@ fn ssh_config_quote(value: &str) -> String {
 }
 
 fn ssh_config_comment(value: &str) -> String {
-    value.chars()
+    value
+        .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
         .split_whitespace()
@@ -495,17 +542,25 @@ fn serialize_ssh_config(data: &VaultData) -> (String, usize) {
     let mut skipped = 0usize;
 
     for (id, folders) in order {
-        let Some(connection) = data.connections.get(&id) else { continue };
-        if connection.port == 0 || !valid_address(&connection.user, &connection.host)
+        let Some(connection) = data.connections.get(&id) else {
+            continue;
+        };
+        if connection.port == 0
+            || !valid_address(&connection.user, &connection.host)
             || resolve_jump_chain(&data.connections, &id).is_err()
         {
             let label = ssh_config_comment(&connection.name);
-            let _ = writeln!(output, "# Skipped {label}: invalid host or jump-host route.\n");
+            let _ = writeln!(
+                output,
+                "# Skipped {label}: invalid host or jump-host route.\n"
+            );
             skipped += 1;
             continue;
         }
 
-        let Some(alias) = aliases.get(&id) else { continue };
+        let Some(alias) = aliases.get(&id) else {
+            continue;
+        };
         if !folders.is_empty() {
             let folder = ssh_config_comment(&folders.join(" / "));
             let _ = writeln!(output, "# Folder: {folder}");
@@ -514,20 +569,34 @@ fn serialize_ssh_config(data: &VaultData) -> (String, usize) {
         let _ = writeln!(output, "    HostName {}", connection.host);
         let _ = writeln!(output, "    User {}", connection.user);
         let _ = writeln!(output, "    Port {}", connection.port);
-        let _ = writeln!(output, "    ServerAliveInterval {}", connection.keepalive_secs);
+        let _ = writeln!(
+            output,
+            "    ServerAliveInterval {}",
+            connection.keepalive_secs
+        );
 
-        if let Some(key_path) = connection.key_path().filter(|path| !path.chars().any(char::is_control)) {
+        if let Some(key_path) = connection
+            .key_path()
+            .filter(|path| !path.chars().any(char::is_control))
+        {
             let _ = writeln!(output, "    IdentityFile {}", ssh_config_quote(&key_path));
             let _ = writeln!(output, "    IdentitiesOnly yes");
         }
         if matches!(&connection.auth, Auth::Password { .. }) {
-            let _ = writeln!(output, "    PreferredAuthentications password,keyboard-interactive");
+            let _ = writeln!(
+                output,
+                "    PreferredAuthentications password,keyboard-interactive"
+            );
         }
 
         let mut jump_aliases = Vec::new();
         let mut jump_seen = std::collections::HashSet::new();
         for jump_id in &connection.jump {
-            if connection.jump_disabled.iter().any(|disabled| disabled == jump_id) {
+            if connection
+                .jump_disabled
+                .iter()
+                .any(|disabled| disabled == jump_id)
+            {
                 continue;
             }
             if jump_seen.insert(jump_id) {
@@ -546,13 +615,27 @@ fn serialize_ssh_config(data: &VaultData) -> (String, usize) {
                 continue;
             }
             match tunnel {
-                Tunnel::Local { bind, dest, enabled: true, .. } => {
+                Tunnel::Local {
+                    bind,
+                    dest,
+                    enabled: true,
+                    ..
+                } => {
                     let _ = writeln!(output, "    LocalForward {bind} {dest}");
                 }
-                Tunnel::Remote { bind, dest, enabled: true, .. } => {
+                Tunnel::Remote {
+                    bind,
+                    dest,
+                    enabled: true,
+                    ..
+                } => {
                     let _ = writeln!(output, "    RemoteForward {bind} {dest}");
                 }
-                Tunnel::Dynamic { bind, enabled: true, .. } => {
+                Tunnel::Dynamic {
+                    bind,
+                    enabled: true,
+                    ..
+                } => {
                     let _ = writeln!(output, "    DynamicForward {bind}");
                 }
                 _ => {}
@@ -579,7 +662,6 @@ pub fn conn_export(vault: &Vault, path: &str) -> Result<ExportReport, String> {
     })
 }
 
-
 /// Exports SSH-compatible connection settings to an OpenSSH client config.
 /// Secret credentials and local host-key trust are intentionally not exported.
 pub fn conn_export_ssh_config(vault: &Vault, path: &str) -> Result<ExportReport, String> {
@@ -599,14 +681,14 @@ pub fn conn_get(vault: &Vault, id: &str) -> Option<Connection> {
     find(vault, id)
 }
 
-
 pub fn highlight_resolve(vault: &Vault, connection_id: &str) -> Result<Vec<String>, String> {
-    let connection = vault.data.connections.get(connection_id).ok_or("connection_not_found")?;
-    tree::resolve_highlight_rules(
-        &vault.data.tree,
-        connection_id,
-        &connection.highlight,
-    ).ok_or("connection_not_in_tree".into())
+    let connection = vault
+        .data
+        .connections
+        .get(connection_id)
+        .ok_or("connection_not_found")?;
+    tree::resolve_highlight_rules(&vault.data.tree, connection_id, &connection.highlight)
+        .ok_or("connection_not_in_tree".into())
 }
 
 pub fn conn_upsert(
@@ -640,21 +722,42 @@ pub fn tree_get(vault: &Vault) -> Vec<TreeNode> {
     vault.data.tree.clone()
 }
 
-
 fn valid_identity_color(color: &str) -> bool {
-    color.len() == 7 && color.starts_with('#') && color[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..].chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
-pub fn conn_set_identity_color(vault: &mut Vault, id: &str, color: Option<String>) -> Result<(), String> {
-    if color.as_deref().is_some_and(|value| !valid_identity_color(value)) { return Err("color_bad_value".into()); }
-    let connection = vault.data.connections.get_mut(id).ok_or("connection_not_found")?;
+pub fn conn_set_identity_color(
+    vault: &mut Vault,
+    id: &str,
+    color: Option<String>,
+) -> Result<(), String> {
+    if color
+        .as_deref()
+        .is_some_and(|value| !valid_identity_color(value))
+    {
+        return Err("color_bad_value".into());
+    }
+    let connection = vault
+        .data
+        .connections
+        .get_mut(id)
+        .ok_or("connection_not_found")?;
     connection.identity_color = color;
     vault.save().map_err(|e| e.code().to_string())
 }
 
 pub fn folder_set_color(vault: &mut Vault, id: &str, color: Option<String>) -> Result<(), String> {
-    if color.as_deref().is_some_and(|value| !valid_identity_color(value)) { return Err("color_bad_value".into()); }
-    if !tree::set_folder_color(&mut vault.data.tree, id, color) { return Err("folder_not_found".into()); }
+    if color
+        .as_deref()
+        .is_some_and(|value| !valid_identity_color(value))
+    {
+        return Err("color_bad_value".into());
+    }
+    if !tree::set_folder_color(&mut vault.data.tree, id, color) {
+        return Err("folder_not_found".into());
+    }
     vault.save().map_err(|e| e.code().to_string())
 }
 
@@ -663,11 +766,18 @@ pub fn folder_set_highlight(
     id: &str,
     highlight: Vec<String>,
 ) -> Result<(), String> {
-    if highlight.len() > 32 || highlight.iter().any(|name| name.trim().is_empty() || name.len() > 128) {
+    if highlight.len() > 32
+        || highlight
+            .iter()
+            .any(|name| name.trim().is_empty() || name.len() > 128)
+    {
         return Err("highlight_bad_assignment".into());
     }
     let mut seen = std::collections::HashSet::new();
-    let highlight: Vec<String> = highlight.into_iter().filter(|name| seen.insert(name.clone())).collect();
+    let highlight: Vec<String> = highlight
+        .into_iter()
+        .filter(|name| seen.insert(name.clone()))
+        .collect();
     if !tree::set_folder_highlight(&mut vault.data.tree, id, highlight) {
         return Err("folder_not_found".into());
     }
@@ -680,19 +790,14 @@ pub fn folder_upsert(
     parent_id: Option<String>,
     name: String,
 ) -> Result<String, String> {
-    let result = tree::upsert_folder(&mut vault.data.tree, id, parent_id, name)
-        .map_err(str::to_string)?;
+    let result =
+        tree::upsert_folder(&mut vault.data.tree, id, parent_id, name).map_err(str::to_string)?;
     vault.save().map_err(|e| e.code().to_string())?;
     Ok(result)
 }
 
-pub fn folder_delete(
-    vault: &mut Vault,
-    id: &str,
-    cascade: bool,
-) -> Result<(), String> {
-    let ids = tree::delete_folder(&mut vault.data.tree, id, cascade)
-        .map_err(str::to_string)?;
+pub fn folder_delete(vault: &mut Vault, id: &str, cascade: bool) -> Result<(), String> {
+    let ids = tree::delete_folder(&mut vault.data.tree, id, cascade).map_err(str::to_string)?;
     for connection_id in ids {
         vault.data.connections.remove(&connection_id);
         for conn in vault.data.connections.values_mut() {
@@ -722,10 +827,7 @@ pub fn search(vault: &Vault, query: &str) -> Vec<tree::SearchHit> {
 
 /// Read-only parse. The dialog shows candidates, skips and warnings before
 /// anything is written to the vault.
-pub fn import_preview(
-    source: &str,
-    path: Option<&str>,
-) -> Result<import::ImportPreview, String> {
+pub fn import_preview(source: &str, path: Option<&str>) -> Result<import::ImportPreview, String> {
     import::preview(source, path).map_err(str::to_string)
 }
 
@@ -737,8 +839,8 @@ pub fn import_apply(
     policy: &str,
 ) -> Result<import::ImportReport, String> {
     let preview = import::preview(source, path).map_err(str::to_string)?;
-    let report = import::apply(&mut vault.data, preview, parent_id, policy)
-        .map_err(str::to_string)?;
+    let report =
+        import::apply(&mut vault.data, preview, parent_id, policy).map_err(str::to_string)?;
     vault.save().map_err(|e| e.code().to_string())?;
     Ok(report)
 }
@@ -747,7 +849,6 @@ pub fn import_apply(
 mod tests {
     use super::*;
     use crate::vault::VaultData;
-
 
     #[test]
     fn connection_export_roundtrips_the_complete_vault_payload() {
@@ -766,7 +867,9 @@ mod tests {
                 name: "database".into(),
                 host: "db.internal".into(),
                 user: "admin".into(),
-                auth: Auth::Password { password: "secret".into() },
+                auth: Auth::Password {
+                    password: "secret".into(),
+                },
                 jump: vec!["bastion".into()],
                 tunnels: vec![Tunnel::Local {
                     bind: "15432".into(),
@@ -778,15 +881,18 @@ mod tests {
                 ..Connection::default()
             },
         );
-        data.known_hosts.insert("db.internal:22".into(), "SHA256:trusted".into());
+        data.known_hosts
+            .insert("db.internal:22".into(), "SHA256:trusted".into());
 
         let exported = serialize_export(&data).unwrap();
         let json = String::from_utf8(exported.clone()).unwrap();
-        assert!(json.contains("secret"), "export includes saved authentication credentials");
+        assert!(
+            json.contains("secret"),
+            "export includes saved authentication credentials"
+        );
         let restored: VaultData = serde_json::from_slice(&exported).unwrap();
         assert_eq!(restored, data);
     }
-
 
     #[test]
     fn openssh_export_includes_aliases_jumps_keys_and_enabled_forwards_but_no_secrets() {
@@ -795,7 +901,9 @@ mod tests {
             id: "prod".into(),
             name: "Production".into(),
             children: vec![
-                TreeNode::Connection { id: "bastion".into() },
+                TreeNode::Connection {
+                    id: "bastion".into(),
+                },
                 TreeNode::Connection { id: "db".into() },
             ],
             highlight: Vec::new(),
@@ -822,14 +930,35 @@ mod tests {
                 name: "Production Database".into(),
                 host: "db.internal".into(),
                 user: "db-user".into(),
-                auth: Auth::Password { password: "database-password".into() },
+                auth: Auth::Password {
+                    password: "database-password".into(),
+                },
                 keepalive_secs: 15,
                 jump: vec!["bastion".into()],
                 tunnels: vec![
-                    Tunnel::Local { bind: "127.0.0.1:15432".into(), dest: "db.internal:5432".into(), description: String::new(), enabled: true },
-                    Tunnel::Remote { bind: "18080".into(), dest: "127.0.0.1:8080".into(), description: String::new(), enabled: true },
-                    Tunnel::Dynamic { bind: "1080".into(), description: String::new(), enabled: true },
-                    Tunnel::Local { bind: "15433".into(), dest: "db.internal:5432".into(), description: String::new(), enabled: false },
+                    Tunnel::Local {
+                        bind: "127.0.0.1:15432".into(),
+                        dest: "db.internal:5432".into(),
+                        description: String::new(),
+                        enabled: true,
+                    },
+                    Tunnel::Remote {
+                        bind: "18080".into(),
+                        dest: "127.0.0.1:8080".into(),
+                        description: String::new(),
+                        enabled: true,
+                    },
+                    Tunnel::Dynamic {
+                        bind: "1080".into(),
+                        description: String::new(),
+                        enabled: true,
+                    },
+                    Tunnel::Local {
+                        bind: "15433".into(),
+                        dest: "db.internal:5432".into(),
+                        description: String::new(),
+                        enabled: false,
+                    },
                 ],
                 ..Connection::default()
             },
@@ -849,7 +978,10 @@ mod tests {
         assert!(config.contains("LocalForward 127.0.0.1:15432 db.internal:5432"));
         assert!(config.contains("RemoteForward 18080 127.0.0.1:8080"));
         assert!(config.contains("DynamicForward 1080"));
-        assert!(!config.contains("15433"), "disabled forwards are not exported");
+        assert!(
+            !config.contains("15433"),
+            "disabled forwards are not exported"
+        );
         assert!(!config.contains("database-password"));
         assert!(!config.contains("jump-passphrase"));
     }
@@ -891,7 +1023,9 @@ mod tests {
             name: "  ".into(),
             host: " 10.0.0.5 ".into(),
             user: " admin ".into(),
-            auth: Auth::Password { password: "secret".into() },
+            auth: Auth::Password {
+                password: "secret".into(),
+            },
             keepalive_secs: 0,
             ..Connection::default()
         };
@@ -899,7 +1033,10 @@ mod tests {
         assert_eq!(c.id, "c1");
         assert_eq!(c.name, "10.0.0.5");
         assert_eq!(c.host, "10.0.0.5");
-        assert_eq!(c.keepalive_secs, 0, "0 means keepalive disabled and is preserved");
+        assert_eq!(
+            c.keepalive_secs, 0,
+            "0 means keepalive disabled and is preserved"
+        );
         assert_eq!(c.password().as_deref(), Some("secret"));
     }
 
@@ -911,24 +1048,54 @@ mod tests {
             host: "server".into(),
             user: "user".into(),
             tunnels: vec![
-                Tunnel::Local { bind: "127.0.0.1:015432".into(), dest: "db.internal:5432".into(), description: String::new(), enabled: true },
-                Tunnel::Remote { bind: "18080".into(), dest: "[::1]:8080".into(), description: String::new(), enabled: true },
+                Tunnel::Local {
+                    bind: "127.0.0.1:015432".into(),
+                    dest: "db.internal:5432".into(),
+                    description: String::new(),
+                    enabled: true,
+                },
+                Tunnel::Remote {
+                    bind: "18080".into(),
+                    dest: "[::1]:8080".into(),
+                    description: String::new(),
+                    enabled: true,
+                },
             ],
             ..Connection::default()
-        }).unwrap();
-        assert_eq!(connection.tunnels, vec![
-            Tunnel::Local { bind: "127.0.0.1:15432".into(), dest: "db.internal:5432".into(), description: String::new(), enabled: true },
-            Tunnel::Remote { bind: "18080".into(), dest: "[::1]:8080".into(), description: String::new(), enabled: true },
-        ]);
+        })
+        .unwrap();
+        assert_eq!(
+            connection.tunnels,
+            vec![
+                Tunnel::Local {
+                    bind: "127.0.0.1:15432".into(),
+                    dest: "db.internal:5432".into(),
+                    description: String::new(),
+                    enabled: true
+                },
+                Tunnel::Remote {
+                    bind: "18080".into(),
+                    dest: "[::1]:8080".into(),
+                    description: String::new(),
+                    enabled: true
+                },
+            ]
+        );
         let forwards = resolve_forwards(&connection.tunnels).unwrap();
-        assert_eq!(forwards[0], PortForward::Local {
-            bind: "127.0.0.1:15432".into(),
-            destination: "db.internal:5432".into(),
-        });
-        assert_eq!(forwards[1], PortForward::Remote {
-            bind: "18080".into(),
-            destination: "[::1]:8080".into(),
-        });
+        assert_eq!(
+            forwards[0],
+            PortForward::Local {
+                bind: "127.0.0.1:15432".into(),
+                destination: "db.internal:5432".into(),
+            }
+        );
+        assert_eq!(
+            forwards[1],
+            PortForward::Remote {
+                bind: "18080".into(),
+                destination: "[::1]:8080".into(),
+            }
+        );
     }
 
     #[test]
@@ -948,24 +1115,42 @@ mod tests {
             },
         ];
         let forwards = resolve_forwards(&tunnels).unwrap();
-        assert_eq!(forwards, vec![PortForward::Remote {
-            bind: "18080".into(),
-            destination: "127.0.0.1:8080".into(),
-        }]);
+        assert_eq!(
+            forwards,
+            vec![PortForward::Remote {
+                bind: "18080".into(),
+                destination: "127.0.0.1:8080".into(),
+            }]
+        );
     }
 
     #[test]
     fn dynamic_tunnel_is_normalized_and_resolved_to_a_socks_forward() {
         let mut tunnels = vec![
-            Tunnel::Dynamic { bind: " 1080 ".into(), description: String::new(), enabled: true },
-            Tunnel::Dynamic { bind: "[::1]:1081".into(), description: String::new(), enabled: true },
+            Tunnel::Dynamic {
+                bind: " 1080 ".into(),
+                description: String::new(),
+                enabled: true,
+            },
+            Tunnel::Dynamic {
+                bind: "[::1]:1081".into(),
+                description: String::new(),
+                enabled: true,
+            },
         ];
         normalize_tunnels(&mut tunnels).unwrap();
         let forwards = resolve_forwards(&tunnels).unwrap();
-        assert_eq!(forwards, vec![
-            PortForward::Dynamic { bind: "1080".into() },
-            PortForward::Dynamic { bind: "[::1]:1081".into() },
-        ]);
+        assert_eq!(
+            forwards,
+            vec![
+                PortForward::Dynamic {
+                    bind: "1080".into()
+                },
+                PortForward::Dynamic {
+                    bind: "[::1]:1081".into()
+                },
+            ]
+        );
         assert_eq!(forwards[0].option(), "-D");
         assert_eq!(forwards[1].argument(), "[::1]:1081");
     }
@@ -973,18 +1158,47 @@ mod tests {
     #[test]
     fn dynamic_tunnel_rejects_bad_endpoints_and_clashes_with_local_listeners() {
         for bind in ["", "0", "host:", "-oProxyCommand=x:1", "a b:1", "70000"] {
-            let tunnels = vec![Tunnel::Dynamic { bind: bind.into(), description: String::new(), enabled: true }];
-            assert_eq!(resolve_forwards(&tunnels).unwrap_err(), "tunnel_bad_endpoint", "{bind:?}");
+            let tunnels = vec![Tunnel::Dynamic {
+                bind: bind.into(),
+                description: String::new(),
+                enabled: true,
+            }];
+            assert_eq!(
+                resolve_forwards(&tunnels).unwrap_err(),
+                "tunnel_bad_endpoint",
+                "{bind:?}"
+            );
         }
         let clash = vec![
-            Tunnel::Local { bind: "127.0.0.1:1080".into(), dest: "db:5432".into(), description: String::new(), enabled: true },
-            Tunnel::Dynamic { bind: "127.0.0.1:1080".into(), description: String::new(), enabled: true },
+            Tunnel::Local {
+                bind: "127.0.0.1:1080".into(),
+                dest: "db:5432".into(),
+                description: String::new(),
+                enabled: true,
+            },
+            Tunnel::Dynamic {
+                bind: "127.0.0.1:1080".into(),
+                description: String::new(),
+                enabled: true,
+            },
         ];
-        assert_eq!(resolve_forwards(&clash).unwrap_err(), "tunnel_duplicate_listener");
+        assert_eq!(
+            resolve_forwards(&clash).unwrap_err(),
+            "tunnel_duplicate_listener"
+        );
         // A reverse forward listens on the server, so the same port is fine.
         let ok = vec![
-            Tunnel::Remote { bind: "1080".into(), dest: "127.0.0.1:80".into(), description: String::new(), enabled: true },
-            Tunnel::Dynamic { bind: "1080".into(), description: String::new(), enabled: true },
+            Tunnel::Remote {
+                bind: "1080".into(),
+                dest: "127.0.0.1:80".into(),
+                description: String::new(),
+                enabled: true,
+            },
+            Tunnel::Dynamic {
+                bind: "1080".into(),
+                description: String::new(),
+                enabled: true,
+            },
         ];
         assert_eq!(resolve_forwards(&ok).unwrap().len(), 2);
     }
@@ -1009,7 +1223,8 @@ mod tests {
                 },
             ],
             ..Connection::default()
-        }).unwrap();
+        })
+        .unwrap();
         assert!(resolve_forwards(&connection.tunnels).unwrap().is_empty());
     }
 
@@ -1034,24 +1249,44 @@ mod tests {
                 },
             ],
             ..Connection::default()
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(resolve_forwards(&connection.tunnels).unwrap().len(), 1);
     }
 
     #[test]
     fn rejects_invalid_or_duplicate_tunnel_listeners() {
         let invalid = normalize(Connection {
-            id: "bad".into(), host: "server".into(), user: "user".into(),
-            tunnels: vec![Tunnel::Local { bind: "127.0.0.1:0".into(), dest: "db:5432".into(), description: String::new(), enabled: true }],
+            id: "bad".into(),
+            host: "server".into(),
+            user: "user".into(),
+            tunnels: vec![Tunnel::Local {
+                bind: "127.0.0.1:0".into(),
+                dest: "db:5432".into(),
+                description: String::new(),
+                enabled: true,
+            }],
             ..Connection::default()
         });
         assert_eq!(invalid.unwrap_err(), "tunnel_bad_endpoint");
 
         let duplicate = normalize(Connection {
-            id: "duplicate".into(), host: "server".into(), user: "user".into(),
+            id: "duplicate".into(),
+            host: "server".into(),
+            user: "user".into(),
             tunnels: vec![
-                Tunnel::Local { bind: "127.0.0.1:15432".into(), dest: "db1:5432".into(), description: String::new(), enabled: true },
-                Tunnel::Local { bind: "127.0.0.1:15432".into(), dest: "db2:5432".into(), description: String::new(), enabled: true },
+                Tunnel::Local {
+                    bind: "127.0.0.1:15432".into(),
+                    dest: "db1:5432".into(),
+                    description: String::new(),
+                    enabled: true,
+                },
+                Tunnel::Local {
+                    bind: "127.0.0.1:15432".into(),
+                    dest: "db2:5432".into(),
+                    description: String::new(),
+                    enabled: true,
+                },
             ],
             ..Connection::default()
         });
@@ -1069,7 +1304,12 @@ mod tests {
             ..Connection::default()
         };
         let c = normalize(c).unwrap();
-        assert_eq!(c.auth, Auth::Password { password: "legacy".into() });
+        assert_eq!(
+            c.auth,
+            Auth::Password {
+                password: "legacy".into()
+            }
+        );
         assert!(c.legacy_password.is_none());
         assert_eq!(c.password().as_deref(), Some("legacy"));
     }
@@ -1078,10 +1318,22 @@ mod tests {
     fn normalize_rejects_incomplete_connections() {
         let base = Connection::default();
         for bad in [
-            Connection { host: "".into(), ..base.clone() },
-            Connection { user: "".into(), ..base.clone() },
-            Connection { port: 0, ..base.clone() },
-            Connection { id: "".into(), ..base.clone() },
+            Connection {
+                host: "".into(),
+                ..base.clone()
+            },
+            Connection {
+                user: "".into(),
+                ..base.clone()
+            },
+            Connection {
+                port: 0,
+                ..base.clone()
+            },
+            Connection {
+                id: "".into(),
+                ..base.clone()
+            },
         ] {
             assert_eq!(normalize(bad).unwrap_err(), "bad_connection");
         }
@@ -1089,7 +1341,12 @@ mod tests {
 
     #[test]
     fn normalize_rejects_option_injection_in_user_and_host() {
-        let base = Connection { id: "c1".into(), host: "h".into(), user: "u".into(), ..Connection::default() };
+        let base = Connection {
+            id: "c1".into(),
+            host: "h".into(),
+            user: "u".into(),
+            ..Connection::default()
+        };
         for (user, host) in [
             ("-oProxyCommand=calc", "h"),
             ("u", "-oProxyCommand=calc"),
@@ -1099,11 +1356,23 @@ mod tests {
             ("u", "h\"evil"),
             ("u", ""),
         ] {
-            let c = Connection { user: user.into(), host: host.into(), ..base.clone() };
+            let c = Connection {
+                user: user.into(),
+                host: host.into(),
+                ..base.clone()
+            };
             assert!(normalize(c).is_err(), "{user}@{host} must be rejected");
         }
-        for (user, host) in [("DOM\\user", "10.0.0.5"), ("admin", "2001:db8::1"), ("a.b-c_d", "srv-1.example.com")] {
-            let c = Connection { user: user.into(), host: host.into(), ..base.clone() };
+        for (user, host) in [
+            ("DOM\\user", "10.0.0.5"),
+            ("admin", "2001:db8::1"),
+            ("a.b-c_d", "srv-1.example.com"),
+        ] {
+            let c = Connection {
+                user: user.into(),
+                host: host.into(),
+                ..base.clone()
+            };
             assert!(normalize(c).is_ok(), "{user}@{host} must be accepted");
         }
     }
@@ -1111,8 +1380,13 @@ mod tests {
     #[test]
     fn empty_credentials_become_agent_auth() {
         for auth in [
-            Auth::Password { password: "".into() },
-            Auth::Key { path: "  ".into(), passphrase: None },
+            Auth::Password {
+                password: "".into(),
+            },
+            Auth::Key {
+                path: "  ".into(),
+                passphrase: None,
+            },
         ] {
             let c = normalize(Connection {
                 id: "c1".into(),
@@ -1134,7 +1408,9 @@ mod tests {
             name: "srv".into(),
             host: "h".into(),
             user: "u".into(),
-            auth: Auth::Password { password: "secret".into() },
+            auth: Auth::Password {
+                password: "secret".into(),
+            },
             protected: true,
             tunnels: vec![Tunnel::Local {
                 bind: "127.0.0.1:15432".into(),
@@ -1187,22 +1463,34 @@ mod tests {
         connections.insert(target.id.clone(), target);
 
         let chain = resolve_jump_chain(&connections, "target").unwrap();
-        assert_eq!(chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["leaf", "middle"]);
+        assert_eq!(
+            chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["leaf", "middle"]
+        );
     }
 
     #[test]
     fn disabled_jump_hosts_are_omitted_from_the_route() {
         let mut connections = std::collections::BTreeMap::new();
         let first = Connection {
-            id: "first".into(), name: "first".into(), host: "first".into(), user: "u".into(),
+            id: "first".into(),
+            name: "first".into(),
+            host: "first".into(),
+            user: "u".into(),
             ..Connection::default()
         };
         let second = Connection {
-            id: "second".into(), name: "second".into(), host: "second".into(), user: "u".into(),
+            id: "second".into(),
+            name: "second".into(),
+            host: "second".into(),
+            user: "u".into(),
             ..Connection::default()
         };
         let target = Connection {
-            id: "target".into(), name: "target".into(), host: "target".into(), user: "u".into(),
+            id: "target".into(),
+            name: "target".into(),
+            host: "target".into(),
+            user: "u".into(),
             jump: vec!["first".into(), "second".into()],
             jump_disabled: vec!["first".into()],
             ..Connection::default()
@@ -1211,69 +1499,127 @@ mod tests {
         connections.insert(second.id.clone(), second);
         connections.insert(target.id.clone(), target);
         let chain = resolve_jump_chain(&connections, "target").unwrap();
-        assert_eq!(chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["second"]);
+        assert_eq!(
+            chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["second"]
+        );
     }
 
     #[test]
     fn disabled_nested_jump_skips_its_entire_nested_route() {
         let mut connections = std::collections::BTreeMap::new();
         let gateway = Connection {
-            id: "gateway".into(), name: "gateway".into(), host: "gateway".into(), user: "u".into(),
+            id: "gateway".into(),
+            name: "gateway".into(),
+            host: "gateway".into(),
+            user: "u".into(),
             ..Connection::default()
         };
         let bastion = Connection {
-            id: "bastion".into(), name: "bastion".into(), host: "bastion".into(), user: "u".into(),
+            id: "bastion".into(),
+            name: "bastion".into(),
+            host: "bastion".into(),
+            user: "u".into(),
             jump: vec!["gateway".into()],
             jump_disabled: vec!["gateway".into()],
             ..Connection::default()
         };
         let target = Connection {
-            id: "target".into(), name: "target".into(), host: "target".into(), user: "u".into(),
-            jump: vec!["bastion".into()], ..Connection::default()
+            id: "target".into(),
+            name: "target".into(),
+            host: "target".into(),
+            user: "u".into(),
+            jump: vec!["bastion".into()],
+            ..Connection::default()
         };
         connections.insert(gateway.id.clone(), gateway);
         connections.insert(bastion.id.clone(), bastion);
         connections.insert(target.id.clone(), target);
         let chain = resolve_jump_chain(&connections, "target").unwrap();
-        assert_eq!(chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["bastion"]);
+        assert_eq!(
+            chain.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["bastion"]
+        );
     }
 
     #[test]
     fn jump_chain_rejects_invalid_proxyjump_syntax() {
         let mut connections = std::collections::BTreeMap::new();
-        connections.insert("target".into(), Connection {
-            id: "target".into(), name: "target".into(), host: "target".into(), user: "u".into(),
-            jump: vec!["bad".into()], ..Connection::default()
-        });
-        connections.insert("bad".into(), Connection {
-            id: "bad".into(), name: "bad".into(), host: "host,other".into(), user: "u".into(),
-            ..Connection::default()
-        });
-        assert_eq!(resolve_jump_chain(&connections, "target").unwrap_err(), "jump_bad_address");
+        connections.insert(
+            "target".into(),
+            Connection {
+                id: "target".into(),
+                name: "target".into(),
+                host: "target".into(),
+                user: "u".into(),
+                jump: vec!["bad".into()],
+                ..Connection::default()
+            },
+        );
+        connections.insert(
+            "bad".into(),
+            Connection {
+                id: "bad".into(),
+                name: "bad".into(),
+                host: "host,other".into(),
+                user: "u".into(),
+                ..Connection::default()
+            },
+        );
+        assert_eq!(
+            resolve_jump_chain(&connections, "target").unwrap_err(),
+            "jump_bad_address"
+        );
         connections.get_mut("bad").unwrap().host = "host.example".into();
         connections.get_mut("bad").unwrap().user = "user@other".into();
-        assert_eq!(resolve_jump_chain(&connections, "target").unwrap_err(), "jump_bad_address");
+        assert_eq!(
+            resolve_jump_chain(&connections, "target").unwrap_err(),
+            "jump_bad_address"
+        );
     }
 
     #[test]
     fn jump_chain_rejects_missing_duplicate_and_cyclic_hops() {
         let mut connections = std::collections::BTreeMap::new();
-        connections.insert("a".into(), Connection {
-            id: "a".into(), name: "a".into(), host: "a".into(), user: "u".into(),
-            jump: vec!["b".into()], ..Connection::default()
-        });
-        connections.insert("b".into(), Connection {
-            id: "b".into(), name: "b".into(), host: "b".into(), user: "u".into(),
-            jump: vec!["a".into()], ..Connection::default()
-        });
-        assert_eq!(resolve_jump_chain(&connections, "a").unwrap_err(), "jump_cycle");
+        connections.insert(
+            "a".into(),
+            Connection {
+                id: "a".into(),
+                name: "a".into(),
+                host: "a".into(),
+                user: "u".into(),
+                jump: vec!["b".into()],
+                ..Connection::default()
+            },
+        );
+        connections.insert(
+            "b".into(),
+            Connection {
+                id: "b".into(),
+                name: "b".into(),
+                host: "b".into(),
+                user: "u".into(),
+                jump: vec!["a".into()],
+                ..Connection::default()
+            },
+        );
+        assert_eq!(
+            resolve_jump_chain(&connections, "a").unwrap_err(),
+            "jump_cycle"
+        );
 
         connections.get_mut("a").unwrap().jump = vec!["missing".into()];
-        assert_eq!(resolve_jump_chain(&connections, "a").unwrap_err(), "jump_not_found");
+        assert_eq!(
+            resolve_jump_chain(&connections, "a").unwrap_err(),
+            "jump_not_found"
+        );
 
         connections.get_mut("a").unwrap().jump = vec!["b".into(), "b".into()];
         connections.get_mut("b").unwrap().jump.clear();
-        assert_eq!(resolve_jump_chain(&connections, "a").unwrap_err(), "jump_duplicate");
+        assert_eq!(
+            resolve_jump_chain(&connections, "a").unwrap_err(),
+            "jump_duplicate"
+        );
     }
 
     #[test]

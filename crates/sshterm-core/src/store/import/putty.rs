@@ -5,12 +5,12 @@
 //! deliberately NOT imported. The session is still created, with a warning in
 //! the preview so the user can set its password afterwards.
 
-use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
 use crate::vault::Auth;
 
-use super::{default_user, ImportCandidate, ImportPreview};
+use super::{ImportCandidate, ImportPreview, default_user};
 
 const SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
 
@@ -44,7 +44,11 @@ pub fn parse() -> Result<ImportPreview, &'static str> {
         let port: u32 = key.get_value("PortNumber").unwrap_or(22);
         let port = u16::try_from(port).unwrap_or(22);
         let user: String = key.get_value("UserName").unwrap_or_default();
-        let user = if user.trim().is_empty() { default_user() } else { user };
+        let user = if user.trim().is_empty() {
+            default_user()
+        } else {
+            user
+        };
         let key_file: String = key.get_value("PublicKeyFile").unwrap_or_default();
 
         let mut warnings = Vec::new();
@@ -55,7 +59,10 @@ pub fn parse() -> Result<ImportPreview, &'static str> {
         let auth = if key_file.trim().is_empty() {
             Auth::Agent
         } else {
-            Auth::Key { path: key_file, passphrase: None }
+            Auth::Key {
+                path: key_file,
+                passphrase: None,
+            }
         };
         out.candidates.push(ImportCandidate {
             label: name.clone(),

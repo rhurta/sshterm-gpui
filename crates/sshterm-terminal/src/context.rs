@@ -54,37 +54,39 @@ impl TerminalView {
         #[cfg(target_os = "linux")]
         {
             let our_uid = effective_uid("self");
-            cx.spawn(async move |view, cx| loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                let keep_polling = view.update(cx, |view, cx| {
-                    let Some(io) = view.io.as_ref() else {
-                        return true;
-                    };
-                    if io.is_remote_session() {
-                        if view.process_context != ProcessContext::Remote {
-                            view.process_context = ProcessContext::Remote;
+            cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(POLL_INTERVAL).await;
+                    let keep_polling = view.update(cx, |view, cx| {
+                        let Some(io) = view.io.as_ref() else {
+                            return true;
+                        };
+                        if io.is_remote_session() {
+                            if view.process_context != ProcessContext::Remote {
+                                view.process_context = ProcessContext::Remote;
+                                cx.notify();
+                            }
+                            return false;
+                        }
+                        let Some(pid) = io.foreground_process_group() else {
+                            // This backend does not expose a local foreground
+                            // process group, so polling cannot change the result.
+                            return false;
+                        };
+                        // Hidden tabs do not need live process-context updates.
+                        if !view.is_visible {
+                            return true;
+                        }
+                        let context = detect(&pid.to_string(), our_uid);
+                        if context != view.process_context {
+                            view.process_context = context;
                             cx.notify();
                         }
-                        return false;
+                        true
+                    });
+                    if !matches!(keep_polling, Ok(true)) {
+                        break;
                     }
-                    let Some(pid) = io.foreground_process_group() else {
-                        // This backend does not expose a local foreground
-                        // process group, so polling cannot change the result.
-                        return false;
-                    };
-                    // Hidden tabs do not need live process-context updates.
-                    if !view.is_visible {
-                        return true;
-                    }
-                    let context = detect(&pid.to_string(), our_uid);
-                    if context != view.process_context {
-                        view.process_context = context;
-                        cx.notify();
-                    }
-                    true
-                });
-                if !matches!(keep_polling, Ok(true)) {
-                    break;
                 }
             })
             .detach();

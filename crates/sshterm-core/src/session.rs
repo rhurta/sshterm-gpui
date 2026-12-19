@@ -615,9 +615,7 @@ pub fn wsl_distros() -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_SSH_DIAGNOSTICS_PER_SESSION, should_emit_ssh_diagnostic, ssh_failure_message,
-    };
+    use super::{MAX_SSH_DIAGNOSTICS_PER_SESSION, should_emit_ssh_diagnostic, ssh_failure_message};
 
     #[test]
     fn recognizes_jump_host_connection_failures() {

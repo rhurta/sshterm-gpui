@@ -8,14 +8,20 @@
 //! upstream; the UI only locks the shared `Term` to render.
 
 use super::{ShellPromptMark, TerminalEventProxy};
-use sshterm_core::logger::{DebugEvent, append_debug_event, debug_logging_on};
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     sync::FairMutex,
     term::Term,
     vte::ansi,
 };
-use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering}}};
+use sshterm_core::logger::{DebugEvent, append_debug_event, debug_logging_on};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    },
+};
 
 /// Input side of a session, implemented by the app over its transport.
 pub trait TerminalIo: Send + Sync {
@@ -76,7 +82,9 @@ impl PlainTextCapture {
                     let decoded = std::str::from_utf8(&self.utf8)
                         .map(str::to_owned)
                         .unwrap_or_else(|_| "\u{fffd}".to_string());
-                    for ch in decoded.chars() { self.put_char(ch); }
+                    for ch in decoded.chars() {
+                        self.put_char(ch);
+                    }
                     self.utf8.clear();
                     self.utf8_expected = 0;
                 }
@@ -96,13 +104,24 @@ impl PlainTextCapture {
             0x08 => self.cursor = self.cursor.saturating_sub(1),
             b'\t' => {
                 let spaces = 8 - (self.cursor % 8);
-                for _ in 0..spaces { self.put_char(' '); }
+                for _ in 0..spaces {
+                    self.put_char(' ');
+                }
             }
             0x00..=0x1f | 0x7f | 0x80..=0x9f => {}
             0x20..=0x7e => self.put_char(byte as char),
-            0xc2..=0xdf => { self.utf8.push(byte); self.utf8_expected = 2; }
-            0xe0..=0xef => { self.utf8.push(byte); self.utf8_expected = 3; }
-            0xf0..=0xf4 => { self.utf8.push(byte); self.utf8_expected = 4; }
+            0xc2..=0xdf => {
+                self.utf8.push(byte);
+                self.utf8_expected = 2;
+            }
+            0xe0..=0xef => {
+                self.utf8.push(byte);
+                self.utf8_expected = 3;
+            }
+            0xf0..=0xf4 => {
+                self.utf8.push(byte);
+                self.utf8_expected = 4;
+            }
             _ => self.put_char('\u{fffd}'),
         }
     }
@@ -131,7 +150,9 @@ impl PlainTextCapture {
                     _ => {}
                 },
                 CaptureState::OscEscape => {
-                    self.state = if byte == b'\\' || byte == 0x9c { CaptureState::Ground } else if byte == 0x1b {
+                    self.state = if byte == b'\\' || byte == 0x9c {
+                        CaptureState::Ground
+                    } else if byte == 0x1b {
                         CaptureState::OscEscape
                     } else {
                         CaptureState::Osc
@@ -143,7 +164,9 @@ impl PlainTextCapture {
                     _ => {}
                 },
                 CaptureState::StringControlEscape => {
-                    self.state = if byte == b'\\' || byte == 0x9c { CaptureState::Ground } else {
+                    self.state = if byte == b'\\' || byte == 0x9c {
+                        CaptureState::Ground
+                    } else {
                         CaptureState::StringControl
                     };
                 }
@@ -225,7 +248,10 @@ impl PlainTextCapture {
 
 #[cfg(test)]
 mod log_capture_tests {
-    use super::{ModifyOtherKeysParser, OutputSink, PlainTextCapture, ShellIntegrationParser, ShellIntegrationUpdate, ShellPromptMark, MAX_CAPTURE_LINE_CHARS, MAX_CAPTURE_READY_BYTES};
+    use super::{
+        MAX_CAPTURE_LINE_CHARS, MAX_CAPTURE_READY_BYTES, ModifyOtherKeysParser, OutputSink,
+        PlainTextCapture, ShellIntegrationParser, ShellIntegrationUpdate, ShellPromptMark,
+    };
     use crate::{SimpleDimensions, TerminalEventProxy};
     use alacritty_terminal::{
         sync::FairMutex,
@@ -237,11 +263,14 @@ mod log_capture_tests {
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     };
 
-
     #[test]
     fn parses_osc7_working_directory_across_chunks_and_st_terminator() {
         let mut parser = ShellIntegrationParser::default();
-        assert!(parser.feed(b"prompt\x1b]7;file://remote.example/home/rod").is_empty());
+        assert!(
+            parser
+                .feed(b"prompt\x1b]7;file://remote.example/home/rod")
+                .is_empty()
+        );
         assert_eq!(
             parser.feed(b"olfo\x1b\\"),
             vec![ShellIntegrationUpdate::WorkingDirectory(
@@ -259,7 +288,9 @@ mod log_capture_tests {
                 ShellIntegrationUpdate::PromptMark(ShellPromptMark::PromptStart),
                 ShellIntegrationUpdate::PromptMark(ShellPromptMark::CommandStart),
                 ShellIntegrationUpdate::PromptMark(ShellPromptMark::CommandExecuted),
-                ShellIntegrationUpdate::PromptMark(ShellPromptMark::CommandFinished { exit_status: Some(127) }),
+                ShellIntegrationUpdate::PromptMark(ShellPromptMark::CommandFinished {
+                    exit_status: Some(127)
+                }),
             ]
         );
     }
@@ -267,9 +298,17 @@ mod log_capture_tests {
     #[test]
     fn ignores_invalid_or_untrusted_osc7_values() {
         let mut parser = ShellIntegrationParser::default();
-        assert!(parser.feed(b"\x1b]7;https://example.com/home\x07").is_empty());
+        assert!(
+            parser
+                .feed(b"\x1b]7;https://example.com/home\x07")
+                .is_empty()
+        );
         assert!(parser.feed(b"\x1b]7;file:///home/rodolfo\x07").is_empty());
-        assert!(parser.feed(b"\x1b]7;file://host/home?token=secret\x07").is_empty());
+        assert!(
+            parser
+                .feed(b"\x1b]7;file://host/home?token=secret\x07")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -310,7 +349,6 @@ mod log_capture_tests {
         assert_eq!(capture.drain(false), "é\n");
     }
 
-
     #[test]
     fn publishes_terminal_mode_changes_to_atomic_cache() {
         let (tx, _rx) = mpsc::unbounded();
@@ -340,12 +378,16 @@ mod log_capture_tests {
         assert_eq!(modify_other_keys.load(Ordering::Acquire), 0);
 
         sink.feed(b"\x1b[?1h");
-        assert!(TermMode::from_bits_truncate(cache.load(Ordering::Acquire))
-            .contains(TermMode::APP_CURSOR));
+        assert!(
+            TermMode::from_bits_truncate(cache.load(Ordering::Acquire))
+                .contains(TermMode::APP_CURSOR)
+        );
 
         sink.feed(b"\x1b[?1l");
-        assert!(!TermMode::from_bits_truncate(cache.load(Ordering::Acquire))
-            .contains(TermMode::APP_CURSOR));
+        assert!(
+            !TermMode::from_bits_truncate(cache.load(Ordering::Acquire))
+                .contains(TermMode::APP_CURSOR)
+        );
     }
 
     #[test]
@@ -377,7 +419,6 @@ mod log_capture_tests {
         assert!(sink.sync_timeout().is_none());
     }
 
-
     #[test]
     fn observes_modify_other_keys_modes_across_chunks_and_reset() {
         let mut parser = ModifyOtherKeysParser::default();
@@ -386,9 +427,18 @@ mod log_capture_tests {
         assert_eq!(update.len(), 1);
         assert_eq!(update[0].level, 2);
         assert!(!update[0].alternate_screen);
-        assert_eq!(parser.feed(b"\x1b[>4m").last().map(|update| update.level), Some(0));
-        assert_eq!(parser.feed(b"\x1b[>4;1m").last().map(|update| update.level), Some(1));
-        assert_eq!(parser.feed(b"\x1bc").last().map(|update| update.level), Some(0));
+        assert_eq!(
+            parser.feed(b"\x1b[>4m").last().map(|update| update.level),
+            Some(0)
+        );
+        assert_eq!(
+            parser.feed(b"\x1b[>4;1m").last().map(|update| update.level),
+            Some(1)
+        );
+        assert_eq!(
+            parser.feed(b"\x1bc").last().map(|update| update.level),
+            Some(0)
+        );
     }
 
     #[test]
@@ -431,7 +481,11 @@ mod log_capture_tests {
     fn ignores_unrelated_or_invalid_private_modes() {
         let mut parser = ModifyOtherKeysParser::default();
         assert!(parser.feed(b"\x1b[?1;2h\x1b[>5;2m\x1b[>4;3m").is_empty());
-        assert!(parser.feed(b"\x1b]title contains \x1b[>4;2m but is only text\x07").is_empty());
+        assert!(
+            parser
+                .feed(b"\x1b]title contains \x1b[>4;2m but is only text\x07")
+                .is_empty()
+        );
         assert_eq!(parser.level, 0);
     }
     #[test]
@@ -465,9 +519,7 @@ mod log_capture_tests {
         capture.feed(b"after drain\n");
         assert_eq!(capture.drain(false), "after drain\n");
     }
-
 }
-
 
 /// Effective xterm modifyOtherKeys state, kept separately for the primary
 /// and alternate screens. Some shells enable this mode for their line editor;
@@ -520,11 +572,7 @@ impl ModifyOtherKeysParser {
         }
     }
 
-    fn set_alternate_screen(
-        &mut self,
-        alternate: bool,
-        updates: &mut Vec<ModifyOtherKeysUpdate>,
-    ) {
+    fn set_alternate_screen(&mut self, alternate: bool, updates: &mut Vec<ModifyOtherKeysUpdate>) {
         if alternate == self.alternate_screen {
             return;
         }
@@ -674,7 +722,9 @@ impl ShellIntegrationParser {
                 },
                 ShellOscState::Osc(mut payload) => match byte {
                     0x07 | 0x9c => {
-                        if let Some(update) = parse_shell_osc(&payload) { updates.push(update); }
+                        if let Some(update) = parse_shell_osc(&payload) {
+                            updates.push(update);
+                        }
                         ShellOscState::Ground
                     }
                     0x1b => ShellOscState::OscEscape(payload),
@@ -686,7 +736,9 @@ impl ShellIntegrationParser {
                 },
                 ShellOscState::OscEscape(mut payload) => match byte {
                     b'\\' => {
-                        if let Some(update) = parse_shell_osc(&payload) { updates.push(update); }
+                        if let Some(update) = parse_shell_osc(&payload) {
+                            updates.push(update);
+                        }
                         ShellOscState::Ground
                     }
                     0x1b => ShellOscState::OscEscape(payload),
@@ -739,7 +791,10 @@ fn parse_shell_osc(payload: &[u8]) -> Option<ShellIntegrationUpdate> {
                 "B" => ShellPromptMark::CommandStart,
                 "C" => ShellPromptMark::CommandExecuted,
                 "D" => ShellPromptMark::CommandFinished {
-                    exit_status: metadata.split(';').next().filter(|s| !s.is_empty())
+                    exit_status: metadata
+                        .split(';')
+                        .next()
+                        .filter(|s| !s.is_empty())
                         .and_then(|s| s.parse::<i32>().ok()),
                 },
                 _ => return None,
@@ -793,11 +848,14 @@ impl OutputSink {
         for chunk in bytes.chunks(64 * 1024) {
             let updates = self.shell_integration.feed(chunk);
             if !updates.is_empty() {
-                self.shell_updates.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                self.shell_updates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend(updates);
             }
             for update in self.modify_other_keys.feed(chunk) {
-                self.modify_other_keys_cache.store(update.level, Ordering::Release);
+                self.modify_other_keys_cache
+                    .store(update.level, Ordering::Release);
                 if debug_logging_on() {
                     let _ = append_debug_event(DebugEvent::TerminalKeyboardMode {
                         source: update.source,
@@ -806,7 +864,10 @@ impl OutputSink {
                     });
                 }
             }
-            self.log_capture.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).feed(chunk);
+            self.log_capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .feed(chunk);
             let mut term = self.term.lock();
             self.parser.advance(&mut *term, chunk);
             // Publish mode changes while still holding the Term lock so the

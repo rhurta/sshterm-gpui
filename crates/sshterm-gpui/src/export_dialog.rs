@@ -10,7 +10,9 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::dialog::{Dialog, DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{ActiveTheme, Disableable as _, IconName, Sizable as _, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Disableable as _, IconName, Sizable as _, WindowExt, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, Context, FocusHandle, IntoElement, ParentElement as _, Render,
     SharedString, Styled, WeakEntity, Window, div, px,
@@ -85,7 +87,10 @@ impl ExportDialog {
             return;
         }
         let (suggested, extensions) = if self.format == "json" {
-            ("sshterm-connections.json".to_string(), vec!["json".to_string()])
+            (
+                "sshterm-connections.json".to_string(),
+                vec!["json".to_string()],
+            )
         } else {
             (String::new(), Vec::new())
         };
@@ -177,15 +182,18 @@ impl ExportDialog {
                 )
                 .child(
                     DropdownButton::new("export-format")
-                        .button(Button::new("export-format-button").small().label(current_label))
+                        .button(
+                            Button::new("export-format-button")
+                                .small()
+                                .label(current_label),
+                        )
                         .dropdown_menu(move |mut menu, _, _| {
                             for (value, label) in FORMATS {
                                 let weak_format = weak_format.clone();
                                 menu = menu.item(PopupMenuItem::new(i18n::tr(label)).on_click(
                                     move |_, _, cx| {
-                                        let _ = weak_format.update(cx, |this, cx| {
-                                            this.set_format(value, cx)
-                                        });
+                                        let _ = weak_format
+                                            .update(cx, |this, cx| this.set_format(value, cx));
                                     },
                                 ));
                             }
@@ -230,14 +238,11 @@ impl ExportDialog {
                 String::new()
             };
             body = body.child(
-                v_flex()
-                    .gap_1()
-                    .text_size(px(theme::text::CONTROL))
-                    .child(
-                        i18n::tr_with("export.complete", "count", report.connections)
-                            .replace("%{note}", &note)
-                            .replace("%{skipped}", &skipped),
-                    ),
+                v_flex().gap_1().text_size(px(theme::text::CONTROL)).child(
+                    i18n::tr_with("export.complete", "count", report.connections)
+                        .replace("%{note}", &note)
+                        .replace("%{skipped}", &skipped),
+                ),
             );
         }
 
@@ -250,23 +255,26 @@ impl ExportDialog {
             .on_cancel(move |_, _, _| !busy)
             .footer(
                 DialogFooter::new()
-                    .child(DialogClose::new().trigger(|button| {
-                        button.outline().small().label(i18n::tr("export.close"))
-                    }))
-                    .child(DialogAction::new().child(
-                        Button::new("export-run")
-                            .small()
-                            .primary()
-                            .icon(IconName::FolderOpen)
-                            .track_focus(&self.focus_handle)
-                            .label(i18n::tr("export.choose_file"))
-                            .disabled(busy)
-                            .on_click(move |_, window, cx| {
-                                let _ = weak_export.update(cx, |this, cx| {
-                                    this.begin_export(window, cx)
-                                });
-                            }),
-                    )),
+                    .child(
+                        DialogClose::new().trigger(|button| {
+                            button.outline().small().label(i18n::tr("export.close"))
+                        }),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("export-run")
+                                .small()
+                                .primary()
+                                .icon(IconName::FolderOpen)
+                                .track_focus(&self.focus_handle)
+                                .label(i18n::tr("export.choose_file"))
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_export
+                                        .update(cx, |this, cx| this.begin_export(window, cx));
+                                }),
+                        ),
+                    ),
             )
             .child(body)
     }

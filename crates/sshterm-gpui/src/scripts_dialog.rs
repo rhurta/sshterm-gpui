@@ -259,9 +259,8 @@ fn build(
             .footer(
                 DialogFooter::new()
                     .child(
-                        DialogClose::new().trigger(|button| {
-                            button.small().label(i18n::tr("scripts.cancel"))
-                        }),
+                        DialogClose::new()
+                            .trigger(|button| button.small().label(i18n::tr("scripts.cancel"))),
                     )
                     .when(!is_load && state.loaded.is_some(), |footer| {
                         let state = state.clone();
@@ -327,11 +326,7 @@ fn body_view(
     let theme = cx.theme().clone();
     let is_load = state.mode == Mode::Load;
 
-    let mut content = v_flex()
-        .flex_1()
-        .min_h_0()
-        .gap_2()
-        .overflow_y_scrollbar();
+    let mut content = v_flex().flex_1().min_h_0().gap_2().overflow_y_scrollbar();
 
     if !ready {
         let status = script_store::status(&state.scripts);
@@ -944,7 +939,9 @@ fn unlock_library(state: &Rc<State>, window_handle: AnyWindowHandle, cx: &mut Ap
 
     let state = state.clone();
     cx.spawn(async move |cx| {
-        let result = rx.await.unwrap_or_else(|_| Err("unlock_failed".to_string()));
+        let result = rx
+            .await
+            .unwrap_or_else(|_| Err("unlock_failed".to_string()));
         let _ = window_handle.update(cx, |_, _, cx| {
             state.unlocking.set(false);
             match result {

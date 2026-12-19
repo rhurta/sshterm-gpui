@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use crate::paths;
-use crate::vault::scripts::{FavoriteScript, ScriptDetail, ScriptError, ScriptSummary, ScriptsData};
+use crate::vault::scripts::{
+    FavoriteScript, ScriptDetail, ScriptError, ScriptSummary, ScriptsData,
+};
 use crate::vault::{ScriptsVault, VaultError};
 
 pub enum ScriptsLibrary {
@@ -18,7 +20,10 @@ pub enum ScriptsLibrary {
     Closed,
     /// `with_master`: opened with the master password, so changing the master
     /// password re-encrypts the library too.
-    Ready { vault: Box<ScriptsVault>, with_master: bool },
+    Ready {
+        vault: Box<ScriptsVault>,
+        with_master: bool,
+    },
     /// The file exists but the master password does not open it.
     NeedsPassword,
     Failed(String),
@@ -42,13 +47,19 @@ fn guard(state: &ScriptsState) -> MutexGuard<'_, ScriptsLibrary> {
 pub fn open_with_master(password: &str) -> ScriptsLibrary {
     let path = paths::scripts_vault_path();
     match ScriptsVault::unlock(&path, password) {
-        Ok(vault) => ScriptsLibrary::Ready { vault: Box::new(vault), with_master: true },
+        Ok(vault) => ScriptsLibrary::Ready {
+            vault: Box::new(vault),
+            with_master: true,
+        },
         Err(VaultError::NotFound) => {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             match ScriptsVault::create(&path, password) {
-                Ok(vault) => ScriptsLibrary::Ready { vault: Box::new(vault), with_master: true },
+                Ok(vault) => ScriptsLibrary::Ready {
+                    vault: Box::new(vault),
+                    with_master: true,
+                },
                 Err(error) => ScriptsLibrary::Failed(error.code().to_string()),
             }
         }
@@ -81,10 +92,22 @@ pub struct ScriptsStatus {
 
 pub fn status(state: &ScriptsState) -> ScriptsStatus {
     match &*guard(state) {
-        ScriptsLibrary::Ready { .. } => ScriptsStatus { state: "ready", detail: None },
-        ScriptsLibrary::NeedsPassword => ScriptsStatus { state: "needs_password", detail: None },
-        ScriptsLibrary::Failed(code) => ScriptsStatus { state: "failed", detail: Some(code.clone()) },
-        ScriptsLibrary::Closed => ScriptsStatus { state: "closed", detail: None },
+        ScriptsLibrary::Ready { .. } => ScriptsStatus {
+            state: "ready",
+            detail: None,
+        },
+        ScriptsLibrary::NeedsPassword => ScriptsStatus {
+            state: "needs_password",
+            detail: None,
+        },
+        ScriptsLibrary::Failed(code) => ScriptsStatus {
+            state: "failed",
+            detail: Some(code.clone()),
+        },
+        ScriptsLibrary::Closed => ScriptsStatus {
+            state: "closed",
+            detail: None,
+        },
     }
 }
 
@@ -94,7 +117,10 @@ pub async fn unlock(state: &ScriptsState, password: String) -> Result<(), String
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.code().to_string())?;
-    *guard(state) = ScriptsLibrary::Ready { vault: Box::new(vault), with_master: false };
+    *guard(state) = ScriptsLibrary::Ready {
+        vault: Box::new(vault),
+        with_master: false,
+    };
     Ok(())
 }
 
@@ -107,7 +133,10 @@ fn library_error(library: &ScriptsLibrary) -> String {
     }
 }
 
-fn read<T>(state: &ScriptsState, f: impl FnOnce(&ScriptsData) -> Result<T, ScriptError>) -> Result<T, String> {
+fn read<T>(
+    state: &ScriptsState,
+    f: impl FnOnce(&ScriptsData) -> Result<T, ScriptError>,
+) -> Result<T, String> {
     let library = guard(state);
     match &*library {
         ScriptsLibrary::Ready { vault, .. } => f(&vault.data).map_err(|e| e.code().to_string()),
@@ -136,7 +165,10 @@ fn mutate<T>(
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn tree(state: &ScriptsState) -> Result<Vec<ScriptSummary>, String> {

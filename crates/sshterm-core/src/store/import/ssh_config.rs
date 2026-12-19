@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::vault::Auth;
 
-use super::{expand_path, default_user, home_dir, ImportCandidate, ImportPreview};
+use super::{ImportCandidate, ImportPreview, default_user, expand_path, home_dir};
 
 struct Block {
     label: String,
@@ -31,9 +31,16 @@ pub fn parse(path: Option<&str>) -> Result<ImportPreview, &'static str> {
 }
 
 fn split_kv(line: &str) -> (&str, String) {
-    let mut parts = line.trim().splitn(2, |c: char| c.is_whitespace() || c == '=');
+    let mut parts = line
+        .trim()
+        .splitn(2, |c: char| c.is_whitespace() || c == '=');
     let key = parts.next().unwrap_or("").trim();
-    let value = parts.next().unwrap_or("").trim().trim_matches('"').to_string();
+    let value = parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .to_string();
     (key, value)
 }
 
@@ -61,7 +68,10 @@ pub fn parse_text(text: &str, file: &Path) -> ImportPreview {
                 let mut problem = None;
                 if alias.is_empty() {
                     problem = Some("missing_host");
-                } else if value.split_whitespace().any(|p| p.contains('*') || p.contains('?')) {
+                } else if value
+                    .split_whitespace()
+                    .any(|p| p.contains('*') || p.contains('?'))
+                {
                     problem = Some("wildcard_host");
                 }
                 current = Some(Block {
@@ -110,14 +120,25 @@ pub fn parse_text(text: &str, file: &Path) -> ImportPreview {
             out.skip(block.label, reason);
             continue;
         }
-        let host = if block.host.is_empty() { block.alias.clone() } else { block.host };
+        let host = if block.host.is_empty() {
+            block.alias.clone()
+        } else {
+            block.host
+        };
         if host.is_empty() {
             out.skip(block.label, "missing_host");
             continue;
         }
-        let user = if block.user.is_empty() { default_user() } else { block.user };
+        let user = if block.user.is_empty() {
+            default_user()
+        } else {
+            block.user
+        };
         let auth = match block.key_file {
-            Some(path) => Auth::Key { path: expand_path(&path, base), passphrase: None },
+            Some(path) => Auth::Key {
+                path: expand_path(&path, base),
+                passphrase: None,
+            },
             None => Auth::Agent,
         };
         out.candidates.push(ImportCandidate {
@@ -177,7 +198,12 @@ Match host *.example.com
         assert_eq!(preview.candidates[2].user, super::super::default_user());
         assert!(preview.skipped.iter().any(|s| s.reason == "wildcard_host"));
         assert!(preview.skipped.iter().any(|s| s.reason == "bad_port"));
-        assert!(preview.skipped.iter().any(|s| s.reason == "unsupported_match"));
+        assert!(
+            preview
+                .skipped
+                .iter()
+                .any(|s| s.reason == "unsupported_match")
+        );
     }
 
     #[test]

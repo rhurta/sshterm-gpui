@@ -47,7 +47,13 @@ fn format_report(info: &PanicHookInfo<'_>, backtrace: &str) -> String {
     )
 }
 
-fn build_report(unix_secs: u64, thread: &str, location: &str, message: &str, backtrace: &str) -> String {
+fn build_report(
+    unix_secs: u64,
+    thread: &str,
+    location: &str,
+    message: &str,
+    backtrace: &str,
+) -> String {
     format!(
         "=== panic (unix time {unix_secs}, sshterm {}) ===\nthread:   {thread}\nlocation: {location}\nmessage:  {message}\nbacktrace:\n{backtrace}\n\n",
         env!("CARGO_PKG_VERSION"),
@@ -55,11 +61,18 @@ fn build_report(unix_secs: u64, thread: &str, location: &str, message: &str, bac
 }
 
 fn unix_seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn append_report(path: &Path, report: &str) {
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = file.write_all(report.as_bytes());
         let _ = file.flush();
     }

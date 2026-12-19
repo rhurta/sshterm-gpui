@@ -3,7 +3,11 @@ use std::fs;
 use tempfile::tempdir;
 
 /// Minimal parameters so the tests run fast.
-const FAST: KdfParams = KdfParams { memory_kib: 8, iterations: 1, lanes: 1 };
+const FAST: KdfParams = KdfParams {
+    memory_kib: 8,
+    iterations: 1,
+    lanes: 1,
+};
 
 fn new_vault(dir: &Path, pw: &str) -> Vault {
     Vault::create_with(&dir.join("t.vault"), pw, FAST).unwrap()
@@ -14,7 +18,9 @@ fn create_save_unlock_roundtrip() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.vault");
     let mut v = new_vault(dir.path(), "correct horse");
-    v.data.known_hosts.insert("10.0.0.5:22".into(), "SHA256:abc".into());
+    v.data
+        .known_hosts
+        .insert("10.0.0.5:22".into(), "SHA256:abc".into());
     v.save().unwrap();
 
     let v2 = Vault::unlock(&path, "correct horse").unwrap();
@@ -54,19 +60,28 @@ fn tampered_header_fails() {
     let mut b = original.clone();
     b[17] ^= 0x01;
     fs::write(&path, &b).unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::WrongPasswordOrCorrupt));
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::WrongPasswordOrCorrupt
+    ));
 
     // altered iterations (1 -> 2, still a valid value)
     let mut b = original.clone();
     b[9] = 2;
     fs::write(&path, &b).unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::WrongPasswordOrCorrupt));
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::WrongPasswordOrCorrupt
+    ));
 
     // unknown version
     let mut b = original.clone();
     b[4] = 9;
     fs::write(&path, &b).unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::UnsupportedVersion(9)));
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::UnsupportedVersion(9)
+    ));
 
     // the original still works
     fs::write(&path, &original).unwrap();
@@ -81,15 +96,25 @@ fn absurd_kdf_params_are_rejected_before_deriving() {
     let mut b = fs::read(&path).unwrap();
     b[5..9].copy_from_slice(&u32::MAX.to_le_bytes()); // huge memory request
     fs::write(&path, &b).unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::InvalidParams));
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::InvalidParams
+    ));
 }
 
 #[test]
 fn not_a_vault_file() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.vault");
-    fs::write(&path, b"hello, this is definitely not a vault file at all, sorry").unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::NotAVault));
+    fs::write(
+        &path,
+        b"hello, this is definitely not a vault file at all, sorry",
+    )
+    .unwrap();
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::NotAVault
+    ));
 }
 
 #[test]
@@ -99,7 +124,10 @@ fn truncated_file_fails() {
     new_vault(dir.path(), "pw");
     let b = fs::read(&path).unwrap();
     fs::write(&path, &b[..40]).unwrap();
-    assert!(matches!(Vault::unlock(&path, "pw").unwrap_err(), VaultError::WrongPasswordOrCorrupt));
+    assert!(matches!(
+        Vault::unlock(&path, "pw").unwrap_err(),
+        VaultError::WrongPasswordOrCorrupt
+    ));
 }
 
 #[test]
@@ -135,14 +163,20 @@ fn change_password_reencrypts() {
 
     v.change_password("new").unwrap();
 
-    assert!(matches!(Vault::unlock(&path, "old").unwrap_err(), VaultError::WrongPasswordOrCorrupt));
+    assert!(matches!(
+        Vault::unlock(&path, "old").unwrap_err(),
+        VaultError::WrongPasswordOrCorrupt
+    ));
     let v2 = Vault::unlock(&path, "new").unwrap();
     assert_eq!(v2.data.known_hosts["h:22"], "SHA256:x");
 
     // the open vault is still usable with the new key
     v.data.known_hosts.insert("h2:22".into(), "SHA256:y".into());
     v.save().unwrap();
-    assert_eq!(Vault::unlock(&path, "new").unwrap().data.known_hosts.len(), 2);
+    assert_eq!(
+        Vault::unlock(&path, "new").unwrap().data.known_hosts.len(),
+        2
+    );
 }
 
 #[test]
@@ -150,7 +184,10 @@ fn change_to_empty_password_is_rejected_and_vault_unchanged() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.vault");
     let mut v = new_vault(dir.path(), "old");
-    assert!(matches!(v.change_password("").unwrap_err(), VaultError::EmptyPassword));
+    assert!(matches!(
+        v.change_password("").unwrap_err(),
+        VaultError::EmptyPassword
+    ));
     assert!(Vault::unlock(&path, "old").is_ok());
 }
 
@@ -186,7 +223,10 @@ fn file_does_not_contain_plaintext() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.vault");
     let mut v = new_vault(dir.path(), "pw");
-    v.data.known_hosts.insert("secret-host-name.example:22".into(), "SHA256:topsecret".into());
+    v.data.known_hosts.insert(
+        "secret-host-name.example:22".into(),
+        "SHA256:topsecret".into(),
+    );
     v.save().unwrap();
     let bytes = fs::read(&path).unwrap();
     let hay = String::from_utf8_lossy(&bytes);
@@ -196,18 +236,24 @@ fn file_does_not_contain_plaintext() {
 
 #[test]
 fn scripts_vault_roundtrips_and_is_independent_of_the_connections_vault() {
-    use super::scripts::ScriptsData;
     use super::ScriptsVault;
+    use super::scripts::ScriptsData;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scripts.vault");
     let mut library = ScriptsVault::create_with(&path, "pw", FAST).unwrap();
-    let id = library.data.save_script(None, None, "Hello", "echo hi", false, 7, None).unwrap();
+    let id = library
+        .data
+        .save_script(None, None, "Hello", "echo hi", false, 7, None)
+        .unwrap();
     library.save().unwrap();
     drop(library);
 
     let reopened = ScriptsVault::unlock(&path, "pw").unwrap();
     assert_eq!(reopened.data.get(&id).unwrap().body, "echo hi");
-    assert!(matches!(ScriptsVault::unlock(&path, "other"), Err(VaultError::WrongPasswordOrCorrupt)));
+    assert!(matches!(
+        ScriptsVault::unlock(&path, "other"),
+        Err(VaultError::WrongPasswordOrCorrupt)
+    ));
     // A scripts file is not a connections vault and vice versa only by payload shape,
     // but the password check is shared: a new library starts empty.
     let empty = ScriptsVault::create_with(&dir.path().join("b.vault"), "pw", FAST).unwrap();
@@ -225,5 +271,8 @@ fn scripts_vault_password_change_reencrypts_the_library() {
     library.change_password("new").unwrap();
     drop(library);
     assert!(ScriptsVault::unlock(&path, "old").is_err());
-    assert_eq!(ScriptsVault::unlock(&path, "new").unwrap().data.tree.len(), 1);
+    assert_eq!(
+        ScriptsVault::unlock(&path, "new").unwrap().data.tree.len(),
+        1
+    );
 }

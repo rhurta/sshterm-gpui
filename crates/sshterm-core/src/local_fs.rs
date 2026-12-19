@@ -49,7 +49,6 @@ pub fn local_drives() -> Vec<String> {
     }
 }
 
-
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalDeleteFailure {
     pub path: String,
@@ -71,11 +70,21 @@ fn validate_local_name(name: &str) -> Result<(), String> {
         || name.contains('/')
         || name.contains('\\')
         || name.chars().any(char::is_control)
-        || name.chars().any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        || name
+            .chars()
+            .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
     {
-        return Err("local_bad_name: Use a single file or folder name without reserved characters.".to_string());
+        return Err(
+            "local_bad_name: Use a single file or folder name without reserved characters."
+                .to_string(),
+        );
     }
-    let device = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
         || (device.len() == 4
             && (device.starts_with("COM") || device.starts_with("LPT"))
@@ -89,8 +98,12 @@ fn validate_local_name(name: &str) -> Result<(), String> {
 fn canonical_local_parent(path: &Path) -> Result<PathBuf, String> {
     let parent = std::fs::canonicalize(path)
         .map_err(|error| format!("local_parent_invalid: {}: {error}", path.display()))?;
-    let metadata = std::fs::metadata(&parent)
-        .map_err(|error| format!("local_parent_metadata_failed: {}: {error}", parent.display()))?;
+    let metadata = std::fs::metadata(&parent).map_err(|error| {
+        format!(
+            "local_parent_metadata_failed: {}: {error}",
+            parent.display()
+        )
+    })?;
     if !metadata.is_dir() {
         return Err(format!("local_parent_not_directory: {}", parent.display()));
     }
@@ -104,11 +117,13 @@ fn local_child_path(parent: &Path, name: &str) -> Result<PathBuf, String> {
 
 fn resolve_local_entry(path: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
     let requested = PathBuf::from(path);
-    let name = requested.file_name()
+    let name = requested
+        .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| format!("local_entry_invalid: {path}"))?;
     validate_local_name(name)?;
-    let parent = requested.parent()
+    let parent = requested
+        .parent()
         .ok_or_else(|| format!("local_entry_parent_invalid: {path}"))?;
     let canonical_parent = canonical_local_parent(parent)?;
     let target = local_child_path(&canonical_parent, name)?;
@@ -123,18 +138,32 @@ fn create_local_directory(parent_path: &str, name: &str) -> Result<(), String> {
     match std::fs::symlink_metadata(&target) {
         Ok(_) => return Err(format!("local_already_exists: {}", target.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("local_entry_metadata_failed: {}: {error}", target.display())),
+        Err(error) => {
+            return Err(format!(
+                "local_entry_metadata_failed: {}: {error}",
+                target.display()
+            ));
+        }
     }
-    std::fs::create_dir(&target)
-        .map_err(|error| format!("local_create_directory_failed: {}: {error}", target.display()))
+    std::fs::create_dir(&target).map_err(|error| {
+        format!(
+            "local_create_directory_failed: {}: {error}",
+            target.display()
+        )
+    })
 }
 
 fn rename_local_entry(path: &str, new_name: &str) -> Result<(), String> {
     let (source, metadata) = resolve_local_entry(path)?;
     if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
-        return Err("local_rename_unsupported: Symbolic links and special files cannot be renamed here.".to_string());
+        return Err(
+            "local_rename_unsupported: Symbolic links and special files cannot be renamed here."
+                .to_string(),
+        );
     }
-    let parent = source.parent().ok_or_else(|| "local_entry_parent_invalid".to_string())?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| "local_entry_parent_invalid".to_string())?;
     let target = local_child_path(parent, new_name)?;
     if target == source {
         return Ok(());
@@ -142,14 +171,22 @@ fn rename_local_entry(path: &str, new_name: &str) -> Result<(), String> {
     match std::fs::symlink_metadata(&target) {
         Ok(_) => return Err(format!("local_already_exists: {}", target.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("local_entry_metadata_failed: {}: {error}", target.display())),
+        Err(error) => {
+            return Err(format!(
+                "local_entry_metadata_failed: {}: {error}",
+                target.display()
+            ));
+        }
     }
     std::fs::rename(&source, &target)
         .map_err(|error| format!("local_rename_failed: {}: {error}", source.display()))
 }
 
 fn delete_local_entries(paths: Vec<String>) -> LocalDeleteResult {
-    let mut result = LocalDeleteResult { deleted: Vec::new(), failed: Vec::new() };
+    let mut result = LocalDeleteResult {
+        deleted: Vec::new(),
+        failed: Vec::new(),
+    };
     let mut seen = std::collections::HashSet::new();
     for path in paths {
         if !seen.insert(path.clone()) {
@@ -158,7 +195,10 @@ fn delete_local_entries(paths: Vec<String>) -> LocalDeleteResult {
         let outcome = (|| {
             let (target, metadata) = resolve_local_entry(&path)?;
             if metadata.file_type().is_symlink() {
-                return Err("local_delete_symlink: Symbolic links are not deleted from this browser.".to_string());
+                return Err(
+                    "local_delete_symlink: Symbolic links are not deleted from this browser."
+                        .to_string(),
+                );
             }
             if metadata.is_file() {
                 std::fs::remove_file(&target)
@@ -167,7 +207,10 @@ fn delete_local_entries(paths: Vec<String>) -> LocalDeleteResult {
                 std::fs::remove_dir(&target)
                     .map_err(|error| format!("local_delete_failed: {}: {error}", target.display()))
             } else {
-                Err("local_delete_unsupported: This file type cannot be deleted safely.".to_string())
+                Err(
+                    "local_delete_unsupported: This file type cannot be deleted safely."
+                        .to_string(),
+                )
             }
         })();
         match outcome {
@@ -205,7 +248,9 @@ fn default_path() -> PathBuf {
         if let Some(path) = std::env::var_os("USERPROFILE") {
             return PathBuf::from(path);
         }
-        if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
             return PathBuf::from(drive).join(path);
         }
     }
@@ -258,7 +303,10 @@ fn is_root(path: &Path) -> bool {
 }
 
 fn list_directory(path: Option<String>) -> Result<LocalDirectoryListing, String> {
-    let requested = path.filter(|value| !value.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_path);
+    let requested = path
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_path);
     let current = std::fs::canonicalize(&requested)
         .map_err(|error| format!("local_path_invalid: {}: {error}", requested.display()))?;
     let metadata = std::fs::metadata(&current)
@@ -268,13 +316,22 @@ fn list_directory(path: Option<String>) -> Result<LocalDirectoryListing, String>
     }
 
     let mut entries = Vec::new();
-    let directory = std::fs::read_dir(&current)
-        .map_err(|error| format!("local_read_directory_failed: {}: {error}", current.display()))?;
+    let directory = std::fs::read_dir(&current).map_err(|error| {
+        format!(
+            "local_read_directory_failed: {}: {error}",
+            current.display()
+        )
+    })?;
     for item in directory {
-        let item = item.map_err(|error| format!("local_read_entry_failed: {}: {error}", current.display()))?;
+        let item = item
+            .map_err(|error| format!("local_read_entry_failed: {}: {error}", current.display()))?;
         let entry_path = item.path();
-        let metadata = std::fs::symlink_metadata(&entry_path)
-            .map_err(|error| format!("local_entry_metadata_failed: {}: {error}", entry_path.display()))?;
+        let metadata = std::fs::symlink_metadata(&entry_path).map_err(|error| {
+            format!(
+                "local_entry_metadata_failed: {}: {error}",
+                entry_path.display()
+            )
+        })?;
         let file_type = metadata.file_type();
         let kind = if file_type.is_symlink() {
             "symlink"
@@ -285,7 +342,9 @@ fn list_directory(path: Option<String>) -> Result<LocalDirectoryListing, String>
         } else {
             "other"
         };
-        let modified = metadata.modified().ok()
+        let modified = metadata
+            .modified()
+            .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs());
         entries.push(LocalFileEntry {
@@ -300,7 +359,8 @@ fn list_directory(path: Option<String>) -> Result<LocalDirectoryListing, String>
     let parent_path = if is_root(&current) {
         None
     } else {
-        current.parent()
+        current
+            .parent()
             .filter(|parent| *parent != current && !parent.as_os_str().is_empty())
             .map(|parent| parent.to_string_lossy().into_owned())
     };
@@ -323,17 +383,27 @@ mod tests {
         std::fs::write(root.path().join("sample.txt"), b"contents are not returned").unwrap();
 
         let listing = list_directory(Some(root.path().to_string_lossy().into_owned())).unwrap();
-        assert_eq!(listing.current_path, display_path(&std::fs::canonicalize(root.path()).unwrap()));
+        assert_eq!(
+            listing.current_path,
+            display_path(&std::fs::canonicalize(root.path()).unwrap())
+        );
         assert!(listing.parent_path.is_some());
-        let folder = listing.entries.iter().find(|entry| entry.name == "folder").unwrap();
+        let folder = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "folder")
+            .unwrap();
         assert_eq!(folder.kind, "directory");
         assert_eq!(folder.size, None);
-        let file = listing.entries.iter().find(|entry| entry.name == "sample.txt").unwrap();
+        let file = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "sample.txt")
+            .unwrap();
         assert_eq!(file.kind, "file");
         assert_eq!(file.size, Some(b"contents are not returned".len() as u64));
         assert!(file.modified.is_some());
     }
-
 
     #[test]
     fn local_create_rename_and_multi_delete_supports_files_and_empty_folders() {

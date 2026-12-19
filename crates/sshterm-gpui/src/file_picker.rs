@@ -71,12 +71,11 @@ pub fn save(
     let on_pick = std::rc::Rc::new(on_pick);
     let (tx, rx) = oneshot::channel();
     rt.spawn(async move {
-        let picked = tokio::task::spawn_blocking(move || {
-            pick_save(&title, &suggested_name, &extensions)
-        })
-        .await
-        .ok()
-        .flatten();
+        let picked =
+            tokio::task::spawn_blocking(move || pick_save(&title, &suggested_name, &extensions))
+                .await
+                .ok()
+                .flatten();
         let _ = tx.send(picked);
     });
     cx.spawn(async move |cx: &mut AsyncApp| {

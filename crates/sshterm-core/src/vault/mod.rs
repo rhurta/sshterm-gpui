@@ -15,14 +15,18 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
-use crypto::{derive_key, encode_header, open, parse_header, random_bytes, seal, KEY_LEN, SALT_LEN};
 pub use crypto::KdfParams;
+use crypto::{
+    KEY_LEN, SALT_LEN, derive_key, encode_header, open, parse_header, random_bytes, seal,
+};
 pub use error::VaultError;
-pub use model::{Auth, Colors, Connection, SftpOptions, TreeNode, Tunnel, VaultData, DEFAULT_FOLDER_ID};
+pub use model::{
+    Auth, Colors, Connection, DEFAULT_FOLDER_ID, SftpOptions, TreeNode, Tunnel, VaultData,
+};
 pub use scripts::ScriptsData;
 
 /// Unlocked encrypted file with a typed payload. While it exists, the key is in
@@ -44,7 +48,9 @@ pub type ScriptsVault = SealedFile<ScriptsData>;
 // Manual Debug: never print the key or the data.
 impl<D> fmt::Debug for SealedFile<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vault").field("path", &self.path).finish_non_exhaustive()
+        f.debug_struct("Vault")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
@@ -63,7 +69,13 @@ impl<D: Serialize + DeserializeOwned + Default> SealedFile<D> {
         }
         let salt = random_bytes::<SALT_LEN>();
         let key = derive_key(password, &salt, &params)?;
-        let vault = SealedFile { path: path.to_path_buf(), key, salt, params, data: D::default() };
+        let vault = SealedFile {
+            path: path.to_path_buf(),
+            key,
+            salt,
+            params,
+            data: D::default(),
+        };
         vault.save()?;
         Ok(vault)
     }
@@ -71,13 +83,23 @@ impl<D: Serialize + DeserializeOwned + Default> SealedFile<D> {
     /// Opens an existing vault.
     pub fn unlock(path: &Path, password: &str) -> Result<Self, VaultError> {
         let bytes = fs::read(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound { VaultError::NotFound } else { VaultError::Io(e) }
+            if e.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotFound
+            } else {
+                VaultError::Io(e)
+            }
         })?;
         let header = parse_header(&bytes)?;
         let key = derive_key(password, &header.salt, &header.params)?;
         let plain = open(&key, &bytes)?;
         let data: D = serde_json::from_slice(&plain)?;
-        Ok(SealedFile { path: path.to_path_buf(), key, salt: header.salt, params: header.params, data })
+        Ok(SealedFile {
+            path: path.to_path_buf(),
+            key,
+            salt: header.salt,
+            params: header.params,
+            data,
+        })
     }
 
     /// Saves the current data (fresh nonce, atomic write).

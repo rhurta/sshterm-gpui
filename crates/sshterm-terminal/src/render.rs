@@ -1,5 +1,4 @@
 use super::hyperlink::openable_url;
-use sshterm_core::logger::record_terminal_prepaint;
 use super::{
     BufferSnapshot, TerminalEventProxy, TerminalView, input::selection_columns, viewport_start,
 };
@@ -13,9 +12,12 @@ use alacritty_terminal::{
     term::cell::{Flags, Hyperlink},
     vte::ansi,
 };
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, h_flex,
+    ActiveTheme, Icon, IconName, Sizable,
     button::{Button, ButtonVariants as _},
+    h_flex,
     kbd::Kbd,
     menu::{ContextMenuExt, PopupMenuItem},
     v_flex,
@@ -23,11 +25,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, CursorStyle, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Rgba,
-    Render, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
 };
-use gpui_kit::component::input::Input;
-use gpui_kit::component::Selectable as _;
+use sshterm_core::logger::record_terminal_prepaint;
 
 /// A zero-size marker whose paint pass knows the terminal's bounds. It exists
 /// only to register the native text-input (IME) handler: `Window::handle_input`
@@ -58,7 +59,10 @@ impl gpui_kit::Element for ImeInputMarker {
         window: &mut Window,
         cx: &mut gpui_kit::App,
     ) -> (gpui_kit::LayoutId, ()) {
-        (window.request_layout(gpui_kit::Style::default(), None, cx), ())
+        (
+            window.request_layout(gpui_kit::Style::default(), None, cx),
+            (),
+        )
     }
 
     fn prepaint(
@@ -147,8 +151,7 @@ fn shrinks_into_cell(
         return true;
     }
     next.is_some_and(|next| {
-        next.column == seg.column + seg.cells
-            && next.text.chars().next().is_some_and(|c| c != ' ')
+        next.column == seg.column + seg.cells && next.text.chars().next().is_some_and(|c| c != ' ')
     })
 }
 
@@ -194,7 +197,11 @@ impl From<CellRenderBuilder> for super::CellRender {
 fn cursor_cell_width(term: &Term<TerminalEventProxy>) -> usize {
     let point = term.renderable_content().cursor.point;
     let cell = &term.grid()[point.line][point.column];
-    if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 }
+    if cell.flags.contains(Flags::WIDE_CHAR) {
+        2
+    } else {
+        1
+    }
 }
 
 fn add_cursor_damage_rows(
@@ -320,16 +327,13 @@ impl TerminalView {
                         }
                         next_span += 1;
                     }
-                    while active_spans
-                        .peek()
-                        .is_some_and(|(_, end)| *end <= char_idx)
-                    {
+                    while active_spans.peek().is_some_and(|(_, end)| *end <= char_idx) {
                         active_spans.pop();
                     }
                 }
-                let active_span = active_spans
-                    .peek()
-                    .map(|(index, _)| &spans.expect("heap only populated for a line").spans[*index]);
+                let active_span = active_spans.peek().map(|(index, _)| {
+                    &spans.expect("heap only populated for a line").spans[*index]
+                });
                 if let Some(span) = active_span {
                     if let Some(color) = span.fg {
                         fg = color;
@@ -551,7 +555,8 @@ impl Render for TerminalView {
         let terminal_focused = window
             .focused(cx)
             .is_some_and(|focused| focused.contains(&self.focus_handle, window));
-        let cursor_shape = if !terminal_focused && buffer.cursor_shape != ansi::CursorShape::Hidden {
+        let cursor_shape = if !terminal_focused && buffer.cursor_shape != ansi::CursorShape::Hidden
+        {
             ansi::CursorShape::HollowBlock
         } else {
             buffer.cursor_shape
@@ -633,9 +638,10 @@ impl Render for TerminalView {
 
             // Search matches are a separate overlay, so they never interfere
             // with the user's terminal text selection or clipboard contents.
-            if let Some((start, end)) = search_match.as_ref().and_then(|range| {
-                search_match_columns(range, grid_line, buffer.columns)
-            }) {
+            if let Some((start, end)) = search_match
+                .as_ref()
+                .and_then(|range| search_match_columns(range, grid_line, buffer.columns))
+            {
                 line_row = line_row.child(
                     div()
                         .absolute()
@@ -822,29 +828,34 @@ impl Render for TerminalView {
                         // terminal hitbox, where element handlers go silent.
                         move |_, _, window, _| {
                             let w = weak.clone();
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                                if phase.capture() {
-                                    let _ = w.update(cx, |view, cx| {
-                                        view.handle_mouse_move(event, window, cx)
-                                    });
-                                }
-                            });
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase.capture() {
+                                        let _ = w.update(cx, |view, cx| {
+                                            view.handle_mouse_move(event, window, cx)
+                                        });
+                                    }
+                                },
+                            );
                             let w = weak.clone();
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                                if phase.capture() {
-                                    let _ = w.update(cx, |view, cx| {
-                                        // A reported terminal mouse button must be
-                                        // released even when mouse-up lands outside
-                                        // the terminal's element hitbox.
-                                        view.report_mouse_up(event, window, cx);
-                                        if event.button == MouseButton::Left
-                                            && (view.is_selecting || view.scrollbar_drag_grab.is_some())
-                                        {
-                                            view.handle_mouse_up(event, window, cx);
-                                        }
-                                    });
-                                }
-                            });
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase.capture() {
+                                        let _ = w.update(cx, |view, cx| {
+                                            // A reported terminal mouse button must be
+                                            // released even when mouse-up lands outside
+                                            // the terminal's element hitbox.
+                                            view.report_mouse_up(event, window, cx);
+                                            if event.button == MouseButton::Left
+                                                && (view.is_selecting
+                                                    || view.scrollbar_drag_grab.is_some())
+                                            {
+                                                view.handle_mouse_up(event, window, cx);
+                                            }
+                                        });
+                                    }
+                                },
+                            );
                         }
                     },
                 )
@@ -915,7 +926,9 @@ impl Render for TerminalView {
                                         .selected(self.search_regex_mode)
                                         .label(".*")
                                         .tooltip(crate::i18n::tr("search.regex_tooltip"))
-                                        .accessibility_label(crate::i18n::tr("search.regex_tooltip"))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "search.regex_tooltip",
+                                        ))
                                         .on_click(move |_, window, cx| {
                                             view.update(cx, |view, cx| {
                                                 view.toggle_search_regex_mode(window, cx);
@@ -948,7 +961,9 @@ impl Render for TerminalView {
                                         .small()
                                         .icon(IconName::ChevronUp)
                                         .tooltip(crate::i18n::tr("search.previous_tooltip"))
-                                        .accessibility_label(crate::i18n::tr("search.previous_tooltip"))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "search.previous_tooltip",
+                                        ))
                                         .on_click(move |_, window, cx| {
                                             view.update(cx, |view, cx| {
                                                 view.navigate_search(Direction::Left, window, cx);
@@ -976,21 +991,18 @@ impl Render for TerminalView {
                                         .small()
                                         .icon(gpui_kit::assets::IconName::X)
                                         .tooltip(crate::i18n::tr("search.close_tooltip"))
-                                        .accessibility_label(crate::i18n::tr("search.close_tooltip"))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "search.close_tooltip",
+                                        ))
                                         .on_click(move |_, window, cx| {
                                             view.update(cx, |view, cx| {
                                                 view.close_search(window, cx);
                                             });
                                         })
-                                })
+                                }),
                         )
                         .when_some(status, |this, message| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .child(message),
-                            )
+                            this.child(div().text_xs().text_color(cx.theme().danger).child(message))
                         }),
                 )
             })
@@ -1102,13 +1114,9 @@ fn search_match_columns(
     if columns == 0 {
         return None;
     }
-    let (start, end) = if (
-        range.start().line.0,
-        range.start().column.0,
-    ) <= (
-        range.end().line.0,
-        range.end().column.0,
-    ) {
+    let (start, end) = if (range.start().line.0, range.start().column.0)
+        <= (range.end().line.0, range.end().column.0)
+    {
         (*range.start(), *range.end())
     } else {
         (*range.end(), *range.start())
@@ -1116,8 +1124,16 @@ fn search_match_columns(
     if line < start.line || line > end.line {
         return None;
     }
-    let first = if line == start.line { start.column.0 } else { 0 };
-    let last = if line == end.line { end.column.0 } else { columns - 1 };
+    let first = if line == start.line {
+        start.column.0
+    } else {
+        0
+    };
+    let last = if line == end.line {
+        end.column.0
+    } else {
+        columns - 1
+    };
     (first <= last).then_some((first.min(columns - 1), last.min(columns - 1)))
 }
 
@@ -1248,9 +1264,15 @@ impl TerminalView {
                 // The scrollbar is a navigation control, not terminal text.
                 .cursor(CursorStyle::Arrow)
                 .bg(cx.theme().muted.alpha(0.12))
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_scrollbar_mouse_down))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::handle_scrollbar_mouse_down),
+                )
                 .on_mouse_move(cx.listener(Self::handle_scrollbar_mouse_move))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_scrollbar_mouse_up))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(Self::handle_scrollbar_mouse_up),
+                )
                 .child(
                     div()
                         .absolute()
@@ -1299,7 +1321,9 @@ impl TerminalView {
         let target_offset = ((1.0 - progress) * history).round() as isize;
         let delta = target_offset - current_offset as isize;
         if delta != 0 {
-            self.term.lock().scroll_display(alacritty_terminal::grid::Scroll::Delta(delta as i32));
+            self.term
+                .lock()
+                .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta as i32));
             cx.notify();
         }
     }
@@ -1317,11 +1341,16 @@ impl TerminalView {
             return;
         };
         let y: f32 = (event.position.y - bounds.origin.y).into();
-        let Some((viewport_height, thumb_height, history, current)) = self.scrollbar_geometry() else {
+        let Some((viewport_height, thumb_height, history, current)) = self.scrollbar_geometry()
+        else {
             return;
         };
         let track_height = (viewport_height - thumb_height).max(0.0);
-        let progress = if history > 0.0 { 1.0 - current as f32 / history } else { 1.0 };
+        let progress = if history > 0.0 {
+            1.0 - current as f32 / history
+        } else {
+            1.0
+        };
         let thumb_top = progress * track_height;
         self.scrollbar_drag_grab = Some(if y >= thumb_top && y <= thumb_top + thumb_height {
             y - thumb_top
@@ -1338,9 +1367,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.scrollbar_drag_grab.is_none()
-            || event.pressed_button != Some(MouseButton::Left)
-        {
+        if self.scrollbar_drag_grab.is_none() || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
         let Some(bounds) = self.last_bounds else {
@@ -1373,8 +1400,14 @@ mod tests {
 
     #[test]
     fn cursor_movement_invalidates_both_cached_rows() {
-        let previous = super::super::CellPosition { line: 12, column: 3 };
-        let current = super::super::CellPosition { line: 14, column: 5 };
+        let previous = super::super::CellPosition {
+            line: 12,
+            column: 3,
+        };
+        let current = super::super::CellPosition {
+            line: 14,
+            column: 5,
+        };
         let mut rows = vec![1, 1];
 
         add_cursor_damage_rows(&mut rows, Some(previous), Some(current), 10, 6);
@@ -1385,7 +1418,10 @@ mod tests {
     #[test]
     fn cursor_movement_outside_viewport_only_invalidates_visible_row() {
         let previous = super::super::CellPosition { line: 3, column: 2 };
-        let current = super::super::CellPosition { line: 11, column: 4 };
+        let current = super::super::CellPosition {
+            line: 11,
+            column: 4,
+        };
         let mut rows = Vec::new();
 
         add_cursor_damage_rows(&mut rows, Some(previous), Some(current), 10, 4);
@@ -1540,7 +1576,11 @@ mod tests {
             .iter()
             .find(|run| run.text.contains('\u{1f642}'))
             .expect("emoji run");
-        assert!(emoji.text.contains('\u{fe0f}'), "emoji run: {:?}", emoji.text);
+        assert!(
+            emoji.text.contains('\u{fe0f}'),
+            "emoji run: {:?}",
+            emoji.text
+        );
         // The emoji occupies columns 2 and 3, so the accented letter lands on
         // column 4: a two-cell emoji, not a clipped one-cell glyph.
         let accent = runs
@@ -1548,7 +1588,11 @@ mod tests {
             .find(|run| run.text.contains('\u{e9}'))
             .expect("accented run");
         assert_eq!(accent.column, 4);
-        assert!(accent.text.contains('\u{301}'), "accented run: {:?}", accent.text);
+        assert!(
+            accent.text.contains('\u{301}'),
+            "accented run: {:?}",
+            accent.text
+        );
         // No run holds a bare combining mark on its own.
         assert!(!runs.iter().any(|run| run.text == "\u{0301}"));
     }
@@ -1615,7 +1659,10 @@ mod tests {
         for run in runs {
             for column in run.column..run.column + run.cells {
                 assert!(column < covered.len());
-                assert!(!covered[column], "column {column} is covered more than once");
+                assert!(
+                    !covered[column],
+                    "column {column} is covered more than once"
+                );
                 covered[column] = true;
             }
         }
@@ -1623,10 +1670,7 @@ mod tests {
 
         let emoji = runs.iter().find(|run| run.text == "🙂").expect("emoji run");
         assert_eq!(emoji.cells, 2);
-        let rendered_text = runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect::<String>();
+        let rendered_text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
         assert!(
             rendered_text.contains("e\u{301}"),
             "combining sequence missing from rendered row: {rendered_text:?}"
@@ -1913,7 +1957,10 @@ mod tests {
         // A text-style symbol is as wide as its cell: it is never reduced.
         let snapshot = snapshot_of("a\u{2713}b", 16);
         let runs = &snapshot.segments_by_line[0];
-        let check = runs.iter().position(|r| r.text.contains('\u{2713}')).unwrap();
+        let check = runs
+            .iter()
+            .position(|r| r.text.contains('\u{2713}'))
+            .unwrap();
         assert!(!shrinks_into_cell(&runs[check], runs.get(check + 1), 16));
     }
 }
