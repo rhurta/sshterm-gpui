@@ -7,11 +7,15 @@ use std::time::Duration;
 
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::dock::{
     DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, DropTarget, PaneRef, PanelId,
     PanelStyle, panel_handle,
 };
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Placement, Sizable as _, Size, Theme, TitleBar, WindowExt, h_flex,
     h_resizable, resizable_panel, v_flex, v_resizable,
@@ -30,6 +34,9 @@ use sshterm_core::session::{self, SessionManager};
 use sshterm_core::sftp::{self, SftpManager};
 use sshterm_core::tunnel::TunnelManager;
 use sshterm_core::vault_service::{self, VaultState};
+use sshterm_core::workspaces::{
+    SavedWorkspace, SplitOrientation, WorkspaceNode, WorkspaceVisibility,
+};
 use sshterm_core::{paths, store};
 use sshterm_terminal::{AppSettings, TerminalExited, TerminalPathRequested, log_layout_bounds};
 use tokio::runtime::Handle;
@@ -37,7 +44,8 @@ use tokio::sync::oneshot;
 
 use crate::appearance;
 use crate::command_palette::{
-    CommandPalette, PaletteCommand, PaletteConnection, PaletteRecentItem, matching_connections,
+    CommandPalette, PaletteCommand, PaletteConnection, PaletteRecentItem, PaletteWorkspace,
+    matching_connections,
 };
 use crate::connection_dialog;
 use crate::connection_tree::{ConnectionTree, open_request};
@@ -65,6 +73,7 @@ gpui_kit::actions!(
         LayoutGrid,
         SplitRight,
         SplitDown,
+        SaveWorkspace,
         Lock
     ]
 );
@@ -282,6 +291,198 @@ fn tab_nodes(tree: &gpui_kit::component::dock::PaneTree) -> Vec<gpui_kit::compon
     nodes
 }
 
+/// Convert the live dock tree into the core workspace format. The Welcome
+/// panel and local shells are deliberately omitted because they are transient
+/// and cannot be restored from a saved connection reference.
+fn saved_workspace_node(
+    node: &gpui_kit::component::dock::PaneNode,
+    panels: &std::collections::HashMap<PanelId, String>,
+    active_panel: Option<PanelId>,
+    focused: &mut Vec<bool>,
+) -> Option<WorkspaceNode> {
+    match node.kind() {
+        gpui_kit::component::dock::PaneRef::Tabs {
+            panels: ids,
+            active_ix,
+        } => {
+            let connection_ids: Vec<String> = ids
+                .iter()
+                .filter_map(|id| panels.get(id).cloned())
+                .collect();
+            if connection_ids.is_empty() {
+                return None;
+            }
+            let active_connection_id = ids
+                .get(active_ix)
+                .and_then(|id| panels.get(id))
+                .cloned()
+                .filter(|id| connection_ids.contains(id));
+            focused.push(active_panel.is_some_and(|id| ids.contains(&id)));
+            Some(WorkspaceNode::Panel {
+                connection_ids,
+                active_connection_id,
+            })
+        }
+        gpui_kit::component::dock::PaneRef::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let children: Vec<WorkspaceNode> = children
+                .iter()
+                .filter_map(|child| saved_workspace_node(child, panels, active_panel, focused))
+                .collect();
+            if children.is_empty() {
+                return None;
+            }
+            if children.len() == 1 {
+                return children.into_iter().next();
+            }
+
+            let orientation = if axis == gpui_kit::Axis::Horizontal {
+                SplitOrientation::Horizontal
+            } else {
+                SplitOrientation::Vertical
+            };
+            let weights: Vec<f32> = sizes
+                .iter()
+                .map(|size| size.map(|value| value.as_f32()).unwrap_or_default())
+                .collect();
+            let mut remainder = children.last().cloned().expect("children is not empty");
+            for index in (0..children.len() - 1).rev() {
+                let first_weight = weights.get(index).copied().unwrap_or_default();
+                let rest_weight: f32 = weights
+                    .iter()
+                    .skip(index + 1)
+                    .take(children.len() - index - 1)
+                    .sum();
+                let ratio = if first_weight > 0. && rest_weight > 0. {
+                    f64::from(first_weight / (first_weight + rest_weight))
+                } else {
+                    0.5
+                };
+                remainder = WorkspaceNode::Split {
+                    orientation,
+                    ratio,
+                    first: Box::new(children[index].clone()),
+                    second: Box::new(remainder),
+                };
+            }
+            Some(remainder)
+        }
+    }
+}
+
+fn workspace_file_stem(name: &str) -> Option<String> {
+    let stem: String = name
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else if character.is_whitespace() {
+                '_'
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches(['-', '_']).to_string();
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn workspace_connection_ids(node: &WorkspaceNode, out: &mut Vec<String>) {
+    match node {
+        WorkspaceNode::Panel { connection_ids, .. } => out.extend(connection_ids.iter().cloned()),
+        WorkspaceNode::Split { first, second, .. } => {
+            workspace_connection_ids(first, out);
+            workspace_connection_ids(second, out);
+        }
+    }
+}
+
+fn restored_workspace_layout(
+    node: &WorkspaceNode,
+    panels: &mut std::collections::HashMap<String, Vec<Entity<TerminalPanel>>>,
+    cursors: &mut std::collections::HashMap<String, usize>,
+    focused_panel: &[bool],
+    focus_index: &mut usize,
+    cx: &App,
+) -> Option<(
+    DockLayout,
+    Option<Entity<TerminalPanel>>,
+    Option<Entity<TerminalPanel>>,
+)> {
+    match node {
+        WorkspaceNode::Panel {
+            connection_ids,
+            active_connection_id,
+        } => {
+            let saved_focus = focused_panel.get(*focus_index).copied().unwrap_or(false);
+            *focus_index += 1;
+            let mut views = Vec::new();
+            let mut active_ix = 0;
+            let mut active = None;
+            let mut focused = None;
+            for id in connection_ids {
+                let cursor = cursors.entry(id.clone()).or_default();
+                let Some(panel) = panels.get(id).and_then(|items| items.get(*cursor)).cloned()
+                else {
+                    continue;
+                };
+                *cursor += 1;
+                if active_connection_id.as_deref() == Some(id.as_str()) && active.is_none() {
+                    active_ix = views.len();
+                    active = Some(panel.clone());
+                }
+                if saved_focus && focused.is_none() {
+                    focused = Some(panel.clone());
+                }
+                views.push(panel);
+            }
+            if views.is_empty() {
+                return None;
+            }
+            if active.is_none() {
+                active = views.first().cloned();
+            }
+            let mut layout = DockLayout::tabs();
+            for panel in views {
+                layout = layout.panel_view(panel_handle(panel), cx);
+            }
+            Some((layout.active_index(active_ix), focused, active))
+        }
+        WorkspaceNode::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } => {
+            let (first_layout, first_focus, first_active) =
+                restored_workspace_layout(first, panels, cursors, focused_panel, focus_index, cx)?;
+            let Some((second_layout, second_focus, second_active)) =
+                restored_workspace_layout(second, panels, cursors, focused_panel, focus_index, cx)
+            else {
+                return Some((first_layout, first_focus, first_active));
+            };
+            let ratio = ratio.clamp(0.05, 0.95) as f32;
+            let first_size = px(ratio * 1000.);
+            let second_size = px((1. - ratio) * 1000.);
+            let layout = match orientation {
+                SplitOrientation::Horizontal => DockLayout::h_split(),
+                SplitOrientation::Vertical => DockLayout::v_split(),
+            }
+            .child(first_layout, Some(first_size))
+            .child(second_layout, Some(second_size));
+            Some((
+                layout,
+                first_focus.or(second_focus),
+                first_active.or(second_active),
+            ))
+        }
+    }
+}
+
 fn terminal_app_settings(config: &Config, active_backdrop: WindowBackdrop) -> AppSettings {
     let background_opacity = if appearance::has_backdrop(&config.appearance, active_backdrop) {
         f32::from(config.appearance.terminal_opacity.clamp(20, 100)) / 100.
@@ -391,6 +592,7 @@ impl Workspace {
         cx.bind_keys([
             KeyBinding::new("ctrl-alt-k", ToggleConsole, None),
             KeyBinding::new("ctrl-alt-p", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-alt-s", SaveWorkspace, None),
             KeyBinding::new("ctrl-alt-l", Lock, None),
         ]);
         // Layout presets and pane navigation must not swallow AltGr characters:
@@ -939,6 +1141,21 @@ impl Workspace {
             return;
         }
         let restore_focus = window.focused(cx);
+        let saved_workspaces = match SavedWorkspace::list(paths::config_dir().join("workspaces")) {
+            Ok(workspaces) => workspaces,
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(i18n::tr_with(
+                        "workspace.error.list",
+                        "error",
+                        error.to_string(),
+                    ))
+                    .title(i18n::tr("workspace.open_title")),
+                    cx,
+                );
+                Vec::new()
+            }
+        };
         let (recent_items, saved_tags): (Vec<(String, PaletteRecentItem)>, Vec<String>) = {
             let guard = vault_service::lock_state(&self.vault);
             match guard.as_ref() {
@@ -992,6 +1209,17 @@ impl Workspace {
             cx,
             restore_focus,
             recent_items.into_iter().map(|(_, item)| item).collect(),
+            saved_workspaces
+                .iter()
+                .map(|workspace| PaletteWorkspace {
+                    label: workspace.name.clone(),
+                    keywords: vec![
+                        workspace.description.clone(),
+                        "workspace".into(),
+                        "layout".into(),
+                    ],
+                })
+                .collect(),
             saved_tags,
         ));
         cx.notify();
@@ -1012,6 +1240,272 @@ impl Workspace {
                 }
             }
             None => self.focus_handle.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn workspace_snapshot(&self, cx: &App) -> SavedWorkspace {
+        let mut panels = std::collections::HashMap::new();
+        for panel in self.panels.iter().filter_map(WeakEntity::upgrade) {
+            if let Some(connection_id) = panel.read(cx).connection_id() {
+                panels.insert(PanelId::from(panel.entity_id()), connection_id.to_string());
+            }
+        }
+        let active_panel = self
+            .active_panel
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|panel| PanelId::from(panel.entity_id()));
+        let mut focused_panel = Vec::new();
+        let root = self
+            .dock
+            .as_ref()
+            .and_then(|dock| dock.read(cx).layout(DockPlacement::Center))
+            .and_then(|tree| {
+                saved_workspace_node(tree.root(), &panels, active_panel, &mut focused_panel)
+            })
+            .unwrap_or(WorkspaceNode::Panel {
+                connection_ids: Vec::new(),
+                active_connection_id: None,
+            });
+
+        SavedWorkspace {
+            format_version: 1,
+            name: String::new(),
+            description: String::new(),
+            root,
+            focused_panel,
+            visibility: WorkspaceVisibility {
+                connections: self.config.workspace_panels.tree_visible,
+                sessions: self.config.command_console.visible,
+            },
+        }
+    }
+
+    fn open_save_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locking || self.lock_screen.is_some() {
+            return;
+        }
+        let snapshot = self.workspace_snapshot(cx);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value("workspace"));
+        let description_input = cx.new(|cx| InputState::new(window, cx));
+        let focused_once = std::rc::Rc::new(std::cell::Cell::new(false));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if !focused_once.get() {
+                focused_once.set(true);
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            let input = input.clone();
+            let description_input = description_input.clone();
+            let snapshot = snapshot.clone();
+            let (width, _) = theme::dialog_size(window.viewport_size());
+            dialog
+                .title(i18n::tr("workspace.save_title"))
+                .bg(theme::opaque_surface(cx.theme().popover))
+                .centered()
+                .width(width)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new()
+                                .trigger(|button| button.label(i18n::tr("tree.cancel"))),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("save-workspace-confirm")
+                                    .label(i18n::tr("workspace.save"))
+                                    .primary(),
+                            ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::text::BODY))
+                                .child(i18n::tr("workspace.save_name")),
+                        )
+                        .child(Input::new(&input))
+                        .child(
+                            div()
+                                .text_size(px(theme::text::BODY))
+                                .child(i18n::tr("workspace.save_description")),
+                        )
+                        .child(Input::new(&description_input)),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input.read(cx).value().trim().to_string();
+                    let description = description_input.read(cx).value().trim().to_string();
+                    let Some(stem) = workspace_file_stem(&name) else {
+                        window.push_notification(
+                            Notification::error(i18n::tr("workspace.error.name_required"))
+                                .title(i18n::tr("workspace.save_title")),
+                            cx,
+                        );
+                        return false;
+                    };
+                    let mut saved = snapshot.clone();
+                    saved.name = name.clone();
+                    saved.description = description;
+                    let path = paths::config_dir()
+                        .join("workspaces")
+                        .join(format!("{stem}.json"));
+                    if path.exists() {
+                        window.push_notification(
+                            Notification::warning(i18n::tr("workspace.error.name_exists"))
+                                .title(i18n::tr("workspace.save_title")),
+                            cx,
+                        );
+                        return false;
+                    }
+                    match saved.save(path) {
+                        Ok(()) => {
+                            window.push_notification(
+                                Notification::success(i18n::tr_with(
+                                    "workspace.saved",
+                                    "name",
+                                    &name,
+                                ))
+                                .title(i18n::tr("workspace.save_title")),
+                                cx,
+                            );
+                            true
+                        }
+                        Err(error) => {
+                            window.push_notification(
+                                Notification::error(i18n::tr_with(
+                                    "workspace.error.save",
+                                    "error",
+                                    error.to_string(),
+                                ))
+                                .title(i18n::tr("workspace.save_title")),
+                                cx,
+                            );
+                            false
+                        }
+                    }
+                })
+        });
+    }
+
+    fn open_saved_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let workspaces = match SavedWorkspace::list(paths::config_dir().join("workspaces")) {
+            Ok(workspaces) => workspaces,
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(i18n::tr_with(
+                        "workspace.error.list",
+                        "error",
+                        error.to_string(),
+                    ))
+                    .title(i18n::tr("workspace.open_title")),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(saved) = workspaces.get(index).cloned() else {
+            return;
+        };
+        let known: std::collections::HashSet<String> = vault_service::lock_state(&self.vault)
+            .as_ref()
+            .map(|vault| vault.data.connections.keys().cloned().collect())
+            .unwrap_or_default();
+        let missing: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            saved
+                .missing_connections(&known)
+                .into_iter()
+                .filter(|id| seen.insert((*id).to_string()))
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut ordered_ids = Vec::new();
+        workspace_connection_ids(&saved.root, &mut ordered_ids);
+        let existing_ids: std::collections::HashSet<PanelId> = self
+            .panels
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .map(|panel| PanelId::from(panel.entity_id()))
+            .chain(
+                self.sftp_panels
+                    .iter()
+                    .filter_map(WeakEntity::upgrade)
+                    .map(|panel| PanelId::from(panel.entity_id())),
+            )
+            .collect();
+
+        // Replace the live dock first. Existing session entities are only weakly
+        // held by Workspace and are dropped after the dock releases them.
+        if let (Some(dock), Some(empty)) = (&self.dock, &self.empty_panel) {
+            dock.update(cx, |dock, cx| {
+                dock.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(empty.clone()), cx),
+                    window,
+                    cx,
+                );
+            });
+        }
+        self.active_panel = None;
+        for id in ordered_ids.iter().filter(|id| known.contains(*id)) {
+            self.open_terminal_inner(OpenRequest::Connection(id.clone()), None, window, cx);
+        }
+
+        let mut available: std::collections::HashMap<String, Vec<Entity<TerminalPanel>>> =
+            std::collections::HashMap::new();
+        for panel in self.panels.iter().filter_map(WeakEntity::upgrade) {
+            if existing_ids.contains(&PanelId::from(panel.entity_id())) {
+                continue;
+            }
+            if let Some(id) = panel.read(cx).connection_id() {
+                available.entry(id.to_owned()).or_default().push(panel);
+            }
+        }
+        let mut cursors = std::collections::HashMap::new();
+        let mut focus_index = 0;
+        let restored = restored_workspace_layout(
+            &saved.root,
+            &mut available,
+            &mut cursors,
+            &saved.focused_panel,
+            &mut focus_index,
+            cx,
+        );
+        if let Some((layout, focused, active)) = restored {
+            if let Some(dock) = &self.dock {
+                dock.update(cx, |dock, cx| dock.set_center(layout, window, cx));
+            }
+            if let Some(active) = active.as_ref() {
+                self.apply_active(Some(active.downgrade()), cx);
+            }
+            let focus = focused.or_else(|| active.clone());
+            if let Some(focus) = focus {
+                let handle = focus.read(cx).focus_handle(cx);
+                window.defer(cx, move |window, cx| handle.focus(window, cx));
+            }
+        }
+        self.config.workspace_panels.tree_visible = saved.visibility.connections;
+        self.config.command_console.visible = saved.visibility.sessions;
+        self.save_config();
+        self.sync_welcome_visibility(window, cx);
+        self.console_refresh(cx);
+        if !missing.is_empty() {
+            window.push_notification(
+                Notification::warning(i18n::tr_with(
+                    "workspace.error.missing",
+                    "ids",
+                    missing.join(", "),
+                ))
+                .title(i18n::tr("workspace.open_title")),
+                cx,
+            );
+        } else {
+            window.push_notification(
+                Notification::success(i18n::tr_with("workspace.opened", "name", &saved.name))
+                    .title(i18n::tr("workspace.open_title")),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -1042,6 +1536,7 @@ impl Workspace {
             PaletteCommand::Settings => self.open_settings(window, cx),
             PaletteCommand::Tunnels => self.open_tunnels(window, cx),
             PaletteCommand::ClearRecents => self.clear_recent_connections(cx),
+            PaletteCommand::SaveWorkspace => self.open_save_workspace_dialog(window, cx),
             PaletteCommand::OpenRecent(index) => {
                 if let Some(id) = self.palette_recent_ids.get(index).cloned() {
                     self.open_terminal(OpenRequest::Connection(id), window, cx);
@@ -1051,6 +1546,9 @@ impl Workspace {
                 if let Some(id) = self.palette_connection_ids.get(index).cloned() {
                     self.open_terminal(OpenRequest::Connection(id), window, cx);
                 }
+            }
+            PaletteCommand::OpenWorkspace(index) => {
+                self.open_saved_workspace(index, window, cx);
             }
         }
     }
@@ -2510,6 +3008,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SaveWorkspace, window, cx| {
+                this.open_save_workspace_dialog(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Lock, window, cx| {
                 this.lock(window, cx);
             }))
@@ -2698,6 +3199,8 @@ impl Render for Workspace {
         let properties_workspace = cx.entity().downgrade();
         let console_workspace = cx.entity().downgrade();
         let layout_workspace = cx.entity().downgrade();
+        let save_workspace = cx.entity().downgrade();
+        let load_workspace = cx.entity().downgrade();
         let mut toolbar = v_flex()
             .w(px(48.))
             .h_full()
@@ -2745,6 +3248,40 @@ impl Render for Workspace {
                         let _ = properties_workspace.update(cx, |ws, cx| ws.toggle_properties(cx));
                     }),
             );
+        let save_tip = i18n::tr("workspace.save_tooltip");
+        let load_tip = i18n::tr("workspace.open");
+        toolbar = toolbar
+            .child(Separator::horizontal().w(px(32.)))
+            .child(
+                Button::new("save-workspace")
+                    .ghost()
+                    .size(px(32.))
+                    .px_0()
+                    .tooltip(save_tip)
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Save).size(px(theme::ICON_TOOLBAR)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ = save_workspace
+                            .update(cx, |ws, cx| ws.open_save_workspace_dialog(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("load-workspace")
+                    .ghost()
+                    .size(px(32.))
+                    .px_0()
+                    .tooltip(load_tip)
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::FolderOpen)
+                            .size(px(theme::ICON_TOOLBAR)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ = load_workspace
+                            .update(cx, |ws, cx| ws.toggle_command_palette(window, cx));
+                    }),
+            )
+            .child(Separator::horizontal().w(px(32.)));
         let presets: [(&str, gpui_kit::assets::IconName, String, u8); 4] = [
             (
                 "layout-single",
@@ -3008,7 +3545,8 @@ fn has_completed_tag_filter(query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        LockPlan, has_completed_tag_filter, preset_groups, shows_local_close, terminal_app_settings,
+        LockPlan, has_completed_tag_filter, preset_groups, shows_local_close,
+        terminal_app_settings, workspace_file_stem,
     };
     use sshterm_core::config::{AppBehaviorSettings, Config, WindowBackdrop};
 
@@ -3017,6 +3555,16 @@ mod tests {
         assert!(!has_completed_tag_filter("#"));
         assert!(has_completed_tag_filter("#prod #"));
         assert!(has_completed_tag_filter("#prod #db #"));
+    }
+
+    #[test]
+    fn workspace_names_become_safe_single_file_stems() {
+        assert_eq!(
+            workspace_file_stem("  Production / EU  "),
+            Some("Production_-_EU".into())
+        );
+        assert_eq!(workspace_file_stem("---"), None);
+        assert_eq!(workspace_file_stem(" "), None);
     }
 
     #[test]

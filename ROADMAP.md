@@ -34,8 +34,19 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   and workspace destinations resolved at send time, with the full safety and
   localization coverage, remain PD3 work. See
   [docs/productivity-pd3.md](docs/productivity-pd3.md).
-- PD4–PD6 — workspaces, script runner and post-login expectations. Not started;
-  each needs its own approval.
+- **PD4 — Saved workspaces (implemented for the supported GPUI surface).** Added
+  validated, serializable JSON snapshots, deterministic listing, keyboard/palette
+  save and open actions, dock reconstruction for known terminal connections,
+  active-tab/focus restoration, and visible missing-connection reporting. Split
+  ratios use weighted dock slot hints; SFTP/local tabs and terminal contents are
+  intentionally excluded. See
+  [docs/productivity-pd4.md](docs/productivity-pd4.md).
+- **PD5 — Runner primitives (partial).** Added step parsing, variable
+  interpolation and bounded expect matching. Execution lifecycle, script
+  metadata/UI and session integration remain. See
+  [docs/productivity-pd5.md](docs/productivity-pd5.md).
+- **PD6 — Post-login (not implemented).** Depends on PD5 execution and output
+  observation; see the PD5 integration notes before starting.
 
 ## Development and validation
 

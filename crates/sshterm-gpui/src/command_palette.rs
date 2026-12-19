@@ -42,8 +42,10 @@ pub enum PaletteCommand {
     Settings,
     Tunnels,
     ClearRecents,
+    SaveWorkspace,
     OpenRecent(usize),
     OpenConnection(usize),
+    OpenWorkspace(usize),
 }
 
 #[cfg(test)]
@@ -68,6 +70,7 @@ impl PaletteCommand {
         Self::Settings,
         Self::Tunnels,
         Self::ClearRecents,
+        Self::SaveWorkspace,
     ];
 }
 
@@ -185,6 +188,12 @@ pub const ACTIONS: &[PaletteAction] = &[
         keywords: &["recent", "history", "clear", "connections"],
         icon: IconName::Trash,
     },
+    PaletteAction {
+        command: PaletteCommand::SaveWorkspace,
+        label_key: "workspace.save",
+        keywords: &["workspace", "snapshot", "save", "layout"],
+        icon: IconName::Save,
+    },
 ];
 
 /// A recent connection label and its searchable connection metadata.
@@ -197,6 +206,13 @@ pub struct PaletteRecentItem {
 /// A saved connection result without credentials.
 #[derive(Clone, Debug)]
 pub struct PaletteConnection {
+    pub label: String,
+    pub keywords: Vec<String>,
+}
+
+/// A saved workspace result without exposing its serialized layout in the UI.
+#[derive(Clone, Debug)]
+pub struct PaletteWorkspace {
     pub label: String,
     pub keywords: Vec<String>,
 }
@@ -215,6 +231,7 @@ pub fn command_at(
     index: IndexPath,
     recent_indices: &[usize],
     connection_count: usize,
+    workspace_indices: &[usize],
     action_indices: &[usize],
 ) -> Option<PaletteCommand> {
     match index.section {
@@ -223,7 +240,11 @@ pub fn command_at(
             .copied()
             .map(PaletteCommand::OpenRecent),
         1 if index.row < connection_count => Some(PaletteCommand::OpenConnection(index.row)),
-        2 => action_indices
+        2 => workspace_indices
+            .get(index.row)
+            .copied()
+            .map(PaletteCommand::OpenWorkspace),
+        3 => action_indices
             .get(index.row)
             .and_then(|row| ACTIONS.get(*row))
             .map(|action| action.command),
@@ -299,6 +320,7 @@ pub struct CommandPalette {
     saved_tags: Vec<String>,
     recent_items: Vec<PaletteRecentItem>,
     connection_items: Vec<PaletteConnection>,
+    workspace_items: Vec<PaletteWorkspace>,
 }
 
 impl CommandPalette {
@@ -308,6 +330,7 @@ impl CommandPalette {
         cx: &mut App,
         restore_focus: Option<FocusHandle>,
         recent_items: Vec<PaletteRecentItem>,
+        workspace_items: Vec<PaletteWorkspace>,
         saved_tags: Vec<String>,
     ) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
@@ -322,6 +345,7 @@ impl CommandPalette {
             saved_tags,
             recent_items,
             connection_items: Vec::new(),
+            workspace_items,
         }
     }
 
@@ -389,10 +413,26 @@ impl CommandPalette {
             Vec::new()
         };
         let connection_count = connection_items.len();
+        let workspace_indices: Vec<usize> = if query.is_empty() || tag_query {
+            if tag_query {
+                Vec::new()
+            } else {
+                (0..self.workspace_items.len()).collect()
+            }
+        } else {
+            self.workspace_items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| {
+                    matches_text(&item.label, &item.keywords, query).then_some(ix)
+                })
+                .collect()
+        };
         let suggestions = suggest_tags(raw_query, &self.saved_tags);
         let state_for_suggestion = self.state.clone();
         let query_for_suggestion = raw_query.to_string();
         let recent_items = &self.recent_items;
+        let workspace_items = &self.workspace_items;
 
         div()
             .absolute()
@@ -434,6 +474,17 @@ impl CommandPalette {
                                             .label(item.label.clone())
                                             .keywords(item.keywords.iter().cloned())
                                             .icon(IconName::Server)
+                                    })),
+                            )
+                            .group(
+                                CommandGroup::new()
+                                    .label(i18n::tr("palette.workspaces"))
+                                    .items(workspace_indices.iter().map(|ix| {
+                                        let item = &workspace_items[*ix];
+                                        CommandItem::new()
+                                            .label(item.label.clone())
+                                            .keywords(item.keywords.iter().cloned())
+                                            .icon(IconName::PanelsTopLeft)
                                     })),
                             )
                             .group(
@@ -497,6 +548,7 @@ impl CommandPalette {
                                     index,
                                     &recent_indices,
                                     connection_count,
+                                    &workspace_indices,
                                     &action_indices,
                                 ) {
                                     on_confirm(command, window, cx);
@@ -548,6 +600,7 @@ mod tests {
                     cx,
                     None,
                     recent_items,
+                    Vec::new(),
                     Vec::new(),
                 ));
             }
@@ -721,26 +774,30 @@ mod tests {
         let action_indices: Vec<_> = (0..ACTIONS.len()).collect();
         for (row, action) in ACTIONS.iter().enumerate() {
             assert_eq!(
-                command_at(IndexPath::new(row).section(2), &[], 0, &action_indices),
+                command_at(IndexPath::new(row).section(3), &[], 0, &[], &action_indices),
                 Some(action.command)
             );
         }
         assert_eq!(
             command_at(
-                IndexPath::new(ACTIONS.len()).section(2),
+                IndexPath::new(ACTIONS.len()).section(3),
                 &[],
                 0,
+                &[],
                 &action_indices
             ),
             None
         );
-        assert_eq!(command_at(IndexPath::new(0).section(0), &[], 0, &[]), None);
         assert_eq!(
-            command_at(IndexPath::new(1).section(0), &[0, 1], 0, &[]),
+            command_at(IndexPath::new(0).section(0), &[], 0, &[], &[]),
+            None
+        );
+        assert_eq!(
+            command_at(IndexPath::new(1).section(0), &[0, 1], 0, &[], &[]),
             Some(PaletteCommand::OpenRecent(1))
         );
         assert_eq!(
-            command_at(IndexPath::new(0).section(1), &[], 1, &[]),
+            command_at(IndexPath::new(0).section(1), &[], 1, &[], &[]),
             Some(PaletteCommand::OpenConnection(0))
         );
     }

@@ -20,3 +20,4 @@ pub mod transport;
 pub mod tunnel;
 pub mod vault;
 pub mod vault_service;
+pub mod workspaces;

@@ -1,0 +1,9 @@
+# PD4 saved workspaces
+
+Adds a non-secret JSON persistence model for named workspace trees: nested horizontal/vertical splits, bounded ratios, terminal connection-panel ordering and active connection, focus path, description, and connection-sidebar/command-console visibility flags. Validation rejects blank names/IDs, invalid ratios, inconsistent active IDs, and unsupported format versions. Loading preserves missing connection IDs in the tree; `missing_connections` reports them for UI recovery.
+
+Persistence is explicit through `SavedWorkspace::save`, `load`, and deterministic directory `list`. No credentials or terminal contents are represented. GPUI exposes Save Workspace on Ctrl+Alt+S and in the command palette. The save dialog focuses the workspace name first and accepts an optional trimmed description. The palette lists snapshots in filename order and restores the selected tree, tab order, active tabs, focus marker, connection-sidebar visibility, and command-console visibility.
+
+Restore reconnects each known connection through the existing terminal open path. Missing IDs are omitted from the rebuilt dock and reported in a visible notification, so the remaining snapshot can still be used. The dock builder accepts pixel slot hints rather than ratios; split ratios are therefore restored as weighted 1000-unit hints and can adjust with the viewport. Only terminal connection panels are serialized; SFTP tabs, local shells, terminal contents, and credentials are intentionally excluded. The `visibility.sessions` field represents command-console visibility and is applied to the existing command-console config field on restore.
+
+Coverage included in the core module: JSON round trip, invalid workspace validation, missing connection reporting, missing-file errors, and deterministic sorted listing. GPUI palette mapping covers filtered saved-workspace rows alongside existing action mapping.
