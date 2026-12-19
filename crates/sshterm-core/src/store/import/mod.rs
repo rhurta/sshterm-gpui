@@ -5,10 +5,10 @@
 //! reasons. `import_apply` re-parses and writes; it never silently overwrites
 //! an existing connection.
 
-pub mod ssh_config;
-pub mod winsshterm;
 #[cfg(windows)]
 pub mod putty;
+pub mod ssh_config;
+pub mod winsshterm;
 
 use std::collections::BTreeMap;
 
@@ -45,8 +45,16 @@ pub struct Skipped {
 pub struct ImportPreview {
     pub source: String,
     pub candidates: Vec<ImportCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    connection_metadata: Vec<ConnectionMetadata>,
     pub skipped: Vec<Skipped>,
     pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConnectionMetadata {
+    tags: Vec<String>,
+    notes: String,
 }
 
 impl ImportPreview {
@@ -54,13 +62,17 @@ impl ImportPreview {
         Self {
             source: source.to_string(),
             candidates: Vec::new(),
+            connection_metadata: Vec::new(),
             skipped: Vec::new(),
             notices: Vec::new(),
         }
     }
 
     pub fn skip(&mut self, label: impl Into<String>, reason: &str) {
-        self.skipped.push(Skipped { label: label.into(), reason: reason.into() });
+        self.skipped.push(Skipped {
+            label: label.into(),
+            reason: reason.into(),
+        });
     }
 }
 
@@ -147,6 +159,10 @@ fn json_parse(path: Option<&str>) -> Result<ImportPreview, &'static str> {
             folder_path: paths.get(id).cloned().unwrap_or_default(),
             warnings: Vec::new(),
         });
+        preview.connection_metadata.push(ConnectionMetadata {
+            tags: connection.tags.clone(),
+            notes: connection.notes.clone(),
+        });
     }
     Ok(preview)
 }
@@ -164,8 +180,9 @@ pub fn apply(
     let mut skipped = preview.skipped;
     let mut created = 0usize;
     let mut folders_created = 0usize;
+    let connection_metadata = preview.connection_metadata;
 
-    for candidate in preview.candidates {
+    for (index, candidate) in preview.candidates.into_iter().enumerate() {
         let duplicate = data.connections.values().any(|c| {
             c.host.eq_ignore_ascii_case(&candidate.host)
                 && c.port == candidate.port
@@ -193,6 +210,14 @@ pub fn apply(
             port: candidate.port,
             user: candidate.user.clone(),
             auth: candidate.auth.clone(),
+            tags: connection_metadata
+                .get(index)
+                .map(|metadata| metadata.tags.clone())
+                .unwrap_or_default(),
+            notes: connection_metadata
+                .get(index)
+                .map(|metadata| metadata.notes.clone())
+                .unwrap_or_default(),
             ..Connection::default()
         };
         data.connections.insert(id.clone(), conn);
@@ -209,7 +234,11 @@ pub fn apply(
     }
 
     tree::reconcile(&mut data.tree, &data.connections);
-    Ok(ImportReport { created, folders_created, skipped })
+    Ok(ImportReport {
+        created,
+        folders_created,
+        skipped,
+    })
 }
 
 fn unique_name(connections: &BTreeMap<String, Connection>, base: &str) -> String {
@@ -351,7 +380,11 @@ mod tests {
                 name: "db-01".into(),
                 host: "10.0.0.5".into(),
                 user: "admin".into(),
-                auth: Auth::Password { password: "secret".into() },
+                auth: Auth::Password {
+                    password: "secret".into(),
+                },
+                tags: vec!["production".into(), "database".into()],
+                notes: "Primary database\nManaged by operations".into(),
                 ..Connection::default()
             },
         );
@@ -375,7 +408,17 @@ mod tests {
         );
         assert_eq!(
             parsed.candidates[0].auth,
-            Auth::Password { password: "secret".into() }
+            Auth::Password {
+                password: "secret".into()
+            }
+        );
+        assert_eq!(
+            parsed.connection_metadata[0].tags,
+            vec!["production".to_string(), "database".to_string()]
+        );
+        assert_eq!(
+            parsed.connection_metadata[0].notes,
+            "Primary database\nManaged by operations"
         );
         assert!(parsed.notices.iter().any(|n| n == "json_plaintext_secrets"));
 
@@ -387,6 +430,11 @@ mod tests {
         assert_eq!(
             tree::paths(&target.tree)[&id],
             vec!["Production".to_string(), "Edge".to_string()]
+        );
+        assert_eq!(target.connections[&id].tags, vec!["production", "database"]);
+        assert_eq!(
+            target.connections[&id].notes,
+            "Primary database\nManaged by operations"
         );
     }
 

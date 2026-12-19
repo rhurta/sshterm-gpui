@@ -106,12 +106,36 @@ fn normalize_zoom_shortcut(value: &str, default: &str) -> String {
         return default.to_string();
     }
     let mut parts: Vec<&str> = value.split('+').collect();
-    let Some(key) = parts.pop() else { return default.to_string() };
+    let Some(key) = parts.pop() else {
+        return default.to_string();
+    };
     let valid_key = (key.len() == 1 && key.is_ascii())
-        || matches!(key.to_ascii_lowercase().as_str(), "plus" | "equal" | "minus" | "comma" | "period" | "slash" | "semicolon" | "quote" | "backtick" | "bracketleft" | "bracketright");
+        || matches!(
+            key.to_ascii_lowercase().as_str(),
+            "plus"
+                | "equal"
+                | "minus"
+                | "comma"
+                | "period"
+                | "slash"
+                | "semicolon"
+                | "quote"
+                | "backtick"
+                | "bracketleft"
+                | "bracketright"
+        );
     let valid_modifiers = !parts.is_empty()
-        && parts.iter().all(|part| matches!(part.to_ascii_lowercase().as_str(), "ctrl" | "control" | "shift" | "alt"));
-    if valid_key && valid_modifiers { value.to_string() } else { default.to_string() }
+        && parts.iter().all(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "ctrl" | "control" | "shift" | "alt"
+            )
+        });
+    if valid_key && valid_modifiers {
+        value.to_string()
+    } else {
+        default.to_string()
+    }
 }
 
 /// Largest scrollback the terminal widgets accept (xterm.js and alacritty).
@@ -126,7 +150,10 @@ pub struct CommandConsoleSettings {
 
 impl Default for CommandConsoleSettings {
     fn default() -> Self {
-        Self { visible: true, height: 180 }
+        Self {
+            visible: true,
+            height: 180,
+        }
     }
 }
 
@@ -225,7 +252,12 @@ pub const MIN_OPACITY: u8 = 20;
 
 impl Default for AppearanceSettings {
     fn default() -> Self {
-        Self { background_image: String::new(), panel_opacity: 85, terminal_opacity: 85, window_backdrop: WindowBackdrop::Off }
+        Self {
+            background_image: String::new(),
+            panel_opacity: 85,
+            terminal_opacity: 85,
+            window_backdrop: WindowBackdrop::Off,
+        }
     }
 }
 
@@ -256,7 +288,13 @@ pub struct WindowGeometry {
 
 impl Default for WindowGeometry {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0, maximized: false }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            maximized: false,
+        }
     }
 }
 
@@ -308,6 +346,84 @@ pub struct Config {
     pub window: WindowGeometry,
     /// Scripts library file (absolute, or relative to config/). Empty = `scripts.vault`.
     pub scripts_vault: String,
+    /// Recently opened connections (ids and timestamps only), newest first.
+    pub recent_connections: Vec<RecentConnection>,
+}
+
+/// Maximum number of persisted recent connections.
+pub const MAX_RECENT_CONNECTIONS: usize = 20;
+
+/// A recently opened connection. Only the id and open timestamp live outside
+/// the encrypted vault; names/hosts are resolved from the vault when shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentConnection {
+    pub id: String,
+    /// Unix timestamp in milliseconds when the connection was last opened.
+    pub opened_at: u64,
+}
+
+impl Default for RecentConnection {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            opened_at: 0,
+        }
+    }
+}
+
+/// Deduplicate by id (keeping the newest entry), sort newest-first and cap at
+/// [`MAX_RECENT_CONNECTIONS`]. Blank ids are dropped.
+pub fn normalize_recent_connections(entries: Vec<RecentConnection>) -> Vec<RecentConnection> {
+    let mut entries: Vec<RecentConnection> = entries
+        .into_iter()
+        .filter(|entry| !entry.id.trim().is_empty())
+        .collect();
+    // Stable sort keeps insertion order for equal timestamps.
+    entries.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+    let mut out: Vec<RecentConnection> = Vec::new();
+    for mut entry in entries {
+        entry.id = entry.id.trim().to_string();
+        if out.iter().any(|existing| existing.id == entry.id) {
+            continue;
+        }
+        out.push(entry);
+        if out.len() >= MAX_RECENT_CONNECTIONS {
+            break;
+        }
+    }
+    out
+}
+
+/// Record an open at `opened_at`: move the id to the front with the new
+/// timestamp, drop duplicates and keep the list bounded.
+pub fn record_recent_connection(recents: &mut Vec<RecentConnection>, id: &str, opened_at: u64) {
+    let id = id.trim();
+    if id.is_empty() {
+        return;
+    }
+    recents.retain(|entry| entry.id != id);
+    recents.insert(
+        0,
+        RecentConnection {
+            id: id.to_string(),
+            opened_at,
+        },
+    );
+    *recents = normalize_recent_connections(std::mem::take(recents));
+}
+
+/// Drop recents whose connection id no longer exists in the vault.
+pub fn prune_recent_connections(
+    recents: &mut Vec<RecentConnection>,
+    exists: impl Fn(&str) -> bool,
+) {
+    recents.retain(|entry| exists(&entry.id));
+}
+
+/// Remove every recent entry (used by the clear-recents action).
+pub fn clear_recent_connections(recents: &mut Vec<RecentConnection>) {
+    recents.clear();
 }
 
 impl Default for Config {
@@ -325,6 +441,7 @@ impl Default for Config {
             appearance: AppearanceSettings::default(),
             window: WindowGeometry::default(),
             scripts_vault: String::new(),
+            recent_connections: Vec::new(),
         }
     }
 }
@@ -333,10 +450,12 @@ impl Config {
     /// Missing or unreadable file -> default values. A broken config.toml
     /// must never prevent the application from starting.
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut cfg: Config = fs::read_to_string(path)
             .ok()
             .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cfg.recent_connections = normalize_recent_connections(cfg.recent_connections);
+        cfg
     }
 
     /// Writes to a temporary file and renames it (atomic write).
@@ -388,7 +507,13 @@ mod tests {
     fn save_and_load_roundtrip() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        Config { language: "es".into(), theme: AppTheme::Nord, ..Default::default() }.save(&path).unwrap();
+        Config {
+            language: "es".into(),
+            theme: AppTheme::Nord,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         let cfg = Config::load(&path);
         assert_eq!(cfg.language, "es");
         assert_eq!(cfg.theme, AppTheme::Nord);
@@ -402,15 +527,32 @@ mod tests {
     fn window_geometry_roundtrips_and_rejects_invalid_values() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let geometry = WindowGeometry { x: 120.0, y: 80.0, width: 1440.0, height: 900.0, maximized: true };
-        Config { window: geometry, ..Default::default() }.save(&path).unwrap();
+        let geometry = WindowGeometry {
+            x: 120.0,
+            y: 80.0,
+            width: 1440.0,
+            height: 900.0,
+            maximized: true,
+        };
+        Config {
+            window: geometry,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         assert_eq!(Config::load(&path).window, geometry);
 
         // Missing section (older configs) keeps the centered default.
         fs::write(&path, "language = \"en\"\n").unwrap();
         assert_eq!(Config::load(&path).window, WindowGeometry::default());
 
-        let invalid = WindowGeometry { x: f32::NAN, y: 0.0, width: 0.0, height: -5.0, maximized: true };
+        let invalid = WindowGeometry {
+            x: f32::NAN,
+            y: 0.0,
+            width: 0.0,
+            height: -5.0,
+            maximized: true,
+        };
         assert_eq!(invalid.normalized(), WindowGeometry::default());
         assert!(!WindowGeometry::default().is_valid());
     }
@@ -419,8 +561,18 @@ mod tests {
     fn catppuccin_themes_roundtrip() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        for theme in [AppTheme::Latte, AppTheme::Frappe, AppTheme::Macchiato, AppTheme::Mocha] {
-            Config { theme, ..Default::default() }.save(&path).unwrap();
+        for theme in [
+            AppTheme::Latte,
+            AppTheme::Frappe,
+            AppTheme::Macchiato,
+            AppTheme::Mocha,
+        ] {
+            Config {
+                theme,
+                ..Default::default()
+            }
+            .save(&path)
+            .unwrap();
             assert_eq!(Config::load(&path).theme, theme);
         }
         fs::write(&path, "theme = \"macchiato\"\n").unwrap();
@@ -436,13 +588,24 @@ mod tests {
         assert_eq!(cfg.appearance, AppearanceSettings::default());
         assert!(cfg.appearance.background_image.is_empty());
 
-        let odd = AppearanceSettings { background_image: "  bg.png ".into(), panel_opacity: 0, terminal_opacity: 250, window_backdrop: WindowBackdrop::Mica }.normalized();
+        let odd = AppearanceSettings {
+            background_image: "  bg.png ".into(),
+            panel_opacity: 0,
+            terminal_opacity: 250,
+            window_backdrop: WindowBackdrop::Mica,
+        }
+        .normalized();
         assert_eq!(odd.background_image, "bg.png");
         assert_eq!(odd.panel_opacity, MIN_OPACITY);
         assert_eq!(odd.terminal_opacity, 100);
         assert_eq!(odd.window_backdrop, WindowBackdrop::Mica);
 
-        Config { appearance: odd.clone(), ..Default::default() }.save(&path).unwrap();
+        Config {
+            appearance: odd.clone(),
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         assert_eq!(Config::load(&path).appearance, odd);
     }
 
@@ -450,9 +613,20 @@ mod tests {
     fn window_backdrop_defaults_to_off_and_parses_names() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert_eq!(Config::load(&path).appearance.window_backdrop, WindowBackdrop::Off);
-        for (name, expected) in [("off", WindowBackdrop::Off), ("transparent", WindowBackdrop::Transparent), ("mica", WindowBackdrop::Mica)] {
-            fs::write(&path, format!("[appearance]\nwindow_backdrop = \"{name}\"\n")).unwrap();
+        assert_eq!(
+            Config::load(&path).appearance.window_backdrop,
+            WindowBackdrop::Off
+        );
+        for (name, expected) in [
+            ("off", WindowBackdrop::Off),
+            ("transparent", WindowBackdrop::Transparent),
+            ("mica", WindowBackdrop::Mica),
+        ] {
+            fs::write(
+                &path,
+                format!("[appearance]\nwindow_backdrop = \"{name}\"\n"),
+            )
+            .unwrap();
             assert_eq!(Config::load(&path).appearance.window_backdrop, expected);
         }
     }
@@ -462,7 +636,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         assert!(Config::load(&path).scripts_vault.is_empty());
-        Config { scripts_vault: "team/scripts.vault".into(), ..Default::default() }.save(&path).unwrap();
+        Config {
+            scripts_vault: "team/scripts.vault".into(),
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         assert_eq!(Config::load(&path).scripts_vault, "team/scripts.vault");
     }
 
@@ -482,7 +661,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         // `strip_special` and `log_input` existed before: they must not break loading
-        fs::write(&path, "log_mode = \"raw\"\nstrip_special = true\nlog_input = false\n").unwrap();
+        fs::write(
+            &path,
+            "log_mode = \"raw\"\nstrip_special = true\nlog_input = false\n",
+        )
+        .unwrap();
         assert_eq!(Config::load(&path).log_mode, LogMode::Raw);
     }
 
@@ -547,7 +730,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "language = \"es\"\n").unwrap();
-        assert_eq!(Config::load(&path).command_console, CommandConsoleSettings::default());
+        assert_eq!(
+            Config::load(&path).command_console,
+            CommandConsoleSettings::default()
+        );
     }
 
     #[test]
@@ -563,7 +749,15 @@ mod tests {
         let loaded = Config::load(&path);
         assert!(!loaded.command_console.visible);
         assert_eq!(loaded.command_console.height, 110);
-        assert_eq!(CommandConsoleSettings { visible: true, height: 5000 }.normalized().height, 900);
+        assert_eq!(
+            CommandConsoleSettings {
+                visible: true,
+                height: 5000
+            }
+            .normalized()
+            .height,
+            900
+        );
     }
 
     #[test]
@@ -571,7 +765,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "language = \"es\"\n").unwrap();
-        assert_eq!(Config::load(&path).workspace_panels, WorkspacePanelSettings::default());
+        assert_eq!(
+            Config::load(&path).workspace_panels,
+            WorkspacePanelSettings::default()
+        );
 
         let mut cfg = Config::load(&path);
         cfg.workspace_panels.tree_visible = false;
@@ -581,11 +778,14 @@ mod tests {
         expanded_folders.insert("folder-1".into(), false);
         cfg.workspace_panels.expanded_folders = expanded_folders.clone();
         cfg.save(&path).unwrap();
-        assert_eq!(Config::load(&path).workspace_panels, WorkspacePanelSettings {
-            tree_visible: false,
-            properties_visible: false,
-            expanded_folders,
-        });
+        assert_eq!(
+            Config::load(&path).workspace_panels,
+            WorkspacePanelSettings {
+                tree_visible: false,
+                properties_visible: false,
+                expanded_folders,
+            }
+        );
     }
 
     #[test]
@@ -640,8 +840,141 @@ mod tests {
     fn language_codes_are_validated() {
         assert_eq!(normalize_language("es").as_deref(), Some("es"));
         assert_eq!(normalize_language(" pt-BR ").as_deref(), Some("pt-BR"));
-        for bad in ["", "-", "es-", "-es", "en\nUS", "a/b", "x".repeat(17).as_str(), "é"] {
+        for bad in [
+            "",
+            "-",
+            "es-",
+            "-es",
+            "en\nUS",
+            "a/b",
+            "x".repeat(17).as_str(),
+            "é",
+        ] {
             assert!(normalize_language(bad).is_none(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn recent_connections_default_empty_and_persist_across_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "language = \"es\"\n").unwrap();
+        assert!(Config::load(&path).recent_connections.is_empty());
+
+        let mut cfg = Config::default();
+        record_recent_connection(&mut cfg.recent_connections, "c1", 100);
+        record_recent_connection(&mut cfg.recent_connections, "c2", 200);
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path);
+        assert_eq!(
+            loaded.recent_connections,
+            vec![
+                RecentConnection {
+                    id: "c2".into(),
+                    opened_at: 200
+                },
+                RecentConnection {
+                    id: "c1".into(),
+                    opened_at: 100
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_connections_are_bounded_and_deduplicated() {
+        let mut recents = Vec::new();
+        for i in 0..(MAX_RECENT_CONNECTIONS + 5) {
+            record_recent_connection(&mut recents, &format!("c{i}"), i as u64);
+        }
+        assert_eq!(recents.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(
+            recents.first().unwrap().id,
+            format!("c{}", MAX_RECENT_CONNECTIONS + 4)
+        );
+        assert!(!recents.iter().any(|entry| entry.id == "c0"));
+
+        // Re-opening moves the id to the front with the latest timestamp.
+        record_recent_connection(&mut recents, "c10", 999);
+        assert_eq!(recents.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(
+            recents[0],
+            RecentConnection {
+                id: "c10".into(),
+                opened_at: 999
+            }
+        );
+        assert_eq!(recents.iter().filter(|entry| entry.id == "c10").count(), 1);
+
+        // Blank ids are ignored.
+        record_recent_connection(&mut recents, "   ", 1000);
+        assert_eq!(recents.len(), MAX_RECENT_CONNECTIONS);
+    }
+
+    #[test]
+    fn recent_connections_prune_deleted_ids_and_clear() {
+        let mut recents = vec![
+            RecentConnection {
+                id: "alive".into(),
+                opened_at: 30,
+            },
+            RecentConnection {
+                id: "gone".into(),
+                opened_at: 20,
+            },
+            RecentConnection {
+                id: "also-alive".into(),
+                opened_at: 10,
+            },
+        ];
+        prune_recent_connections(&mut recents, |id| id != "gone");
+        assert_eq!(
+            recents,
+            vec![
+                RecentConnection {
+                    id: "alive".into(),
+                    opened_at: 30
+                },
+                RecentConnection {
+                    id: "also-alive".into(),
+                    opened_at: 10
+                },
+            ]
+        );
+        clear_recent_connections(&mut recents);
+        assert!(recents.is_empty());
+    }
+
+    #[test]
+    fn hand_edited_recent_connections_are_normalized_on_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut entries = String::new();
+        for i in 0..30 {
+            entries.push_str(&format!(
+                "[[recent_connections]]\nid = \"id{i}\"\nopened_at = {}\n",
+                i
+            ));
+        }
+        // Duplicate older entry for id29 must lose against the newest one.
+        entries.push_str("[[recent_connections]]\nid = \"id29\"\nopened_at = 1\n");
+        entries.push_str("[[recent_connections]]\nid = \"\"\nopened_at = 500\n");
+        fs::write(&path, entries).unwrap();
+        let loaded = Config::load(&path).recent_connections;
+        assert_eq!(loaded.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(
+            loaded[0],
+            RecentConnection {
+                id: "id29".into(),
+                opened_at: 29
+            }
+        );
+        assert_eq!(loaded.iter().filter(|entry| entry.id == "id29").count(), 1);
+        assert!(loaded.iter().all(|entry| !entry.id.is_empty()));
+        assert!(
+            loaded
+                .windows(2)
+                .all(|pair| pair[0].opened_at >= pair[1].opened_at)
+        );
     }
 }

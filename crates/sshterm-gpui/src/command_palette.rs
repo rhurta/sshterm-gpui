@@ -10,12 +10,14 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Styled as _, Window,
+    AnyElement, App, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Styled as _, Window, div, px,
 };
 
 use crate::i18n;
@@ -39,6 +41,9 @@ pub enum PaletteCommand {
     NewFolder,
     Settings,
     Tunnels,
+    ClearRecents,
+    OpenRecent(usize),
+    OpenConnection(usize),
 }
 
 #[cfg(test)]
@@ -62,6 +67,7 @@ impl PaletteCommand {
         Self::NewFolder,
         Self::Settings,
         Self::Tunnels,
+        Self::ClearRecents,
     ];
 }
 
@@ -173,28 +179,137 @@ pub const ACTIONS: &[PaletteAction] = &[
         keywords: &["tunnels", "forwarding", "ports"],
         icon: IconName::Link2,
     },
+    PaletteAction {
+        command: PaletteCommand::ClearRecents,
+        label_key: "tree.clear_recents",
+        keywords: &["recent", "history", "clear", "connections"],
+        icon: IconName::Trash,
+    },
 ];
 
-/// Resolve a confirmed palette row back to its command. `CommandState`
-/// reports the item's original, unfiltered model path, so filtering by query
-/// never renumbers rows: ungrouped items use section 0 and their input
-/// position as the row.
-pub fn command_at(index: IndexPath) -> Option<PaletteCommand> {
-    if index.section != 0 {
+/// A recent connection label and its searchable connection metadata.
+#[derive(Clone, Debug)]
+pub struct PaletteRecentItem {
+    pub label: String,
+    pub keywords: Vec<String>,
+}
+
+/// A saved connection result without credentials.
+#[derive(Clone, Debug)]
+pub struct PaletteConnection {
+    pub label: String,
+    pub keywords: Vec<String>,
+}
+
+pub fn matching_connections<'a>(
+    connections: impl Iterator<Item = &'a sshterm_core::vault::Connection>,
+    query: &str,
+) -> Vec<&'a sshterm_core::vault::Connection> {
+    connections
+        .filter(|connection| connection.matches_metadata_query(query))
+        .collect()
+}
+
+/// Resolve the original grouped model path reported by CommandState.
+pub fn command_at(
+    index: IndexPath,
+    recent_indices: &[usize],
+    connection_count: usize,
+    action_indices: &[usize],
+) -> Option<PaletteCommand> {
+    match index.section {
+        0 => recent_indices
+            .get(index.row)
+            .copied()
+            .map(PaletteCommand::OpenRecent),
+        1 if index.row < connection_count => Some(PaletteCommand::OpenConnection(index.row)),
+        2 => action_indices
+            .get(index.row)
+            .and_then(|row| ACTIONS.get(*row))
+            .map(|action| action.command),
+        _ => None,
+    }
+}
+
+fn matches_text(label: &str, keywords: &[String], query: &str) -> bool {
+    let query = query.to_lowercase();
+    label.to_lowercase().contains(&query)
+        || keywords
+            .iter()
+            .any(|keyword| keyword.to_lowercase().contains(&query))
+}
+
+fn active_tag_fragment(query: &str) -> Option<&str> {
+    if query.is_empty() || query.chars().last().is_some_and(char::is_whitespace) {
         return None;
     }
-    ACTIONS.get(index.row).map(|action| action.command)
+    query
+        .split_whitespace()
+        .last()
+        .filter(|token| token.starts_with('#'))
+}
+
+fn has_tag_query(query: &str) -> bool {
+    query.split_whitespace().any(|token| token.starts_with('#'))
+}
+
+fn suggest_tags(query: &str, tags: &[String]) -> Vec<String> {
+    let Some(active) = active_tag_fragment(query) else {
+        return Vec::new();
+    };
+    let prefix = active.trim_start_matches('#').to_lowercase();
+    let mut tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.last().copied() == Some(active) {
+        tokens.pop();
+    }
+    let used: std::collections::HashSet<String> = tokens
+        .into_iter()
+        .filter(|token| token.starts_with('#') && token.len() > 1)
+        .map(|token| token.trim_start_matches('#').to_lowercase())
+        .collect();
+    tags.iter()
+        .filter(|tag| {
+            let lower = tag.to_lowercase();
+            lower.starts_with(&prefix) && !used.contains(&lower)
+        })
+        .cloned()
+        .collect()
+}
+
+fn apply_tag_suggestion(query: &str, tag: &str) -> String {
+    let token = format!("#{}", tag.trim().trim_start_matches('#'));
+    if let Some(active) = active_tag_fragment(query) {
+        let start = query.len() - active.len();
+        format!("{}{}", &query[..start], token)
+    } else {
+        let trimmed = query.trim_end();
+        if trimmed.is_empty() {
+            token
+        } else {
+            format!("{trimmed} {token}")
+        }
+    }
 }
 
 /// The palette entity plus the focus target captured when it opened.
 pub struct CommandPalette {
     state: gpui_kit::Entity<CommandState>,
     restore_focus: Option<FocusHandle>,
+    query: String,
+    saved_tags: Vec<String>,
+    recent_items: Vec<PaletteRecentItem>,
+    connection_items: Vec<PaletteConnection>,
 }
 
 impl CommandPalette {
     /// Build the palette and focus its query field once it has been rendered.
-    pub fn open(window: &mut Window, cx: &mut App, restore_focus: Option<FocusHandle>) -> Self {
+    pub fn open(
+        window: &mut Window,
+        cx: &mut App,
+        restore_focus: Option<FocusHandle>,
+        recent_items: Vec<PaletteRecentItem>,
+        saved_tags: Vec<String>,
+    ) -> Self {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let focus_state = state.clone();
         window.defer(cx, move |window, cx| {
@@ -203,7 +318,16 @@ impl CommandPalette {
         Self {
             state,
             restore_focus,
+            query: String::new(),
+            saved_tags,
+            recent_items,
+            connection_items: Vec::new(),
         }
+    }
+
+    pub fn set_query_results(&mut self, query: String, connection_items: Vec<PaletteConnection>) {
+        self.query = query;
+        self.connection_items = connection_items;
     }
 
     /// The element that had focus before the palette opened, when still known.
@@ -217,6 +341,7 @@ impl CommandPalette {
     pub fn render(
         &self,
         cx: &mut App,
+        on_query: impl Fn(&str, &mut Window, &mut App) + 'static,
         on_confirm: impl Fn(PaletteCommand, &mut Window, &mut App) + 'static,
         on_close: impl Fn(&mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -224,6 +349,50 @@ impl CommandPalette {
         let close = Rc::new(on_close);
         let close_for_key = close.clone();
         let close_for_click = close.clone();
+        let raw_query = self.query.as_str();
+        let query = raw_query.trim();
+        let tag_query = has_tag_query(query);
+        let recent_indices: Vec<usize> = if query.is_empty() {
+            (0..self.recent_items.len()).collect()
+        } else if tag_query {
+            Vec::new()
+        } else {
+            self.recent_items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| {
+                    matches_text(&item.label, &item.keywords, query).then_some(ix)
+                })
+                .collect()
+        };
+        let action_indices: Vec<usize> = if query.is_empty() {
+            (0..ACTIONS.len()).collect()
+        } else if tag_query {
+            Vec::new()
+        } else {
+            ACTIONS
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, action)| {
+                    let keywords: Vec<String> = action
+                        .keywords
+                        .iter()
+                        .map(|word| (*word).to_string())
+                        .collect();
+                    matches_text(&i18n::tr(action.label_key), &keywords, query).then_some(ix)
+                })
+                .collect()
+        };
+        let connection_items = if tag_query {
+            self.connection_items.clone()
+        } else {
+            Vec::new()
+        };
+        let connection_count = connection_items.len();
+        let suggestions = suggest_tags(raw_query, &self.saved_tags);
+        let state_for_suggestion = self.state.clone();
+        let query_for_suggestion = raw_query.to_string();
+        let recent_items = &self.recent_items;
 
         div()
             .absolute()
@@ -248,15 +417,88 @@ impl CommandPalette {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         Command::new(&self.state)
-                            .items(ACTIONS.iter().map(|action| {
-                                CommandItem::new()
-                                    .label(i18n::tr(action.label_key))
-                                    .keywords(action.keywords.iter().copied())
-                                    .icon(action.icon)
-                            }))
+                            .filterable(false)
+                            .group(CommandGroup::new().label(i18n::tr("tree.recents")).items(
+                                recent_indices.iter().map(|ix| {
+                                    let item = &recent_items[*ix];
+                                    CommandItem::new()
+                                        .label(item.label.clone())
+                                        .keywords(item.keywords.iter().cloned())
+                                }),
+                            ))
+                            .group(
+                                CommandGroup::new()
+                                    .label(i18n::tr("palette.connections"))
+                                    .items(connection_items.iter().map(|item| {
+                                        CommandItem::new()
+                                            .label(item.label.clone())
+                                            .keywords(item.keywords.iter().cloned())
+                                            .icon(IconName::Server)
+                                    })),
+                            )
+                            .group(
+                                CommandGroup::new()
+                                    .label(i18n::tr("workspace.actions"))
+                                    .items(action_indices.iter().map(|ix| {
+                                        let action = &ACTIONS[*ix];
+                                        CommandItem::new()
+                                            .label(i18n::tr(action.label_key))
+                                            .keywords(action.keywords.iter().copied())
+                                            .icon(action.icon)
+                                    })),
+                            )
+                            .footer(move |_, _, cx| {
+                                let mut footer =
+                                    gpui_kit::component::v_flex().gap_1().px_3().py_2();
+                                if active_tag_fragment(&query_for_suggestion).is_some() {
+                                    footer = footer.child(
+                                        div()
+                                            .text_size(px(crate::theme::text::META))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(i18n::tr("tree.tag_suggestions")),
+                                    );
+                                    if suggestions.is_empty() {
+                                        footer = footer.child(
+                                            div()
+                                                .text_size(px(crate::theme::text::META))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(i18n::tr("tree.no_tag_suggestions")),
+                                        );
+                                    } else {
+                                        let mut chips =
+                                            gpui_kit::component::h_flex().gap_1().flex_wrap();
+                                        for tag in &suggestions {
+                                            let state = state_for_suggestion.clone();
+                                            let query = query_for_suggestion.clone();
+                                            let picked = tag.clone();
+                                            chips = chips.child(
+                                                Button::new(format!("palette-tag-{tag}"))
+                                                    .ghost()
+                                                    .small()
+                                                    .label(format!("#{tag}"))
+                                                    .on_click(move |_, window, cx| {
+                                                        let next =
+                                                            apply_tag_suggestion(&query, &picked);
+                                                        state.update(cx, |state, cx| {
+                                                            state.set_query(next, window, cx);
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        footer = footer.child(chips);
+                                    }
+                                }
+                                footer
+                            })
                             .max_h(px(420.))
+                            .on_query(on_query)
                             .on_confirm(move |index, window, cx| {
-                                if let Some(command) = command_at(index) {
+                                if let Some(command) = command_at(
+                                    index,
+                                    &recent_indices,
+                                    connection_count,
+                                    &action_indices,
+                                ) {
                                     on_confirm(command, window, cx);
                                 }
                             }),
@@ -275,10 +517,13 @@ mod tests {
     use gpui_kit::component::IndexPath;
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::{
-        div, Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window,
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
     };
 
-    use super::{command_at, CommandPalette, PaletteCommand, ACTIONS};
+    use super::{
+        ACTIONS, CommandPalette, PaletteCommand, apply_tag_suggestion, command_at,
+        matching_connections, suggest_tags,
+    };
 
     struct PaletteHarness {
         palette: Option<CommandPalette>,
@@ -288,8 +533,23 @@ mod tests {
 
     impl PaletteHarness {
         fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            self.open_with_recent_items(window, cx, Vec::new());
+        }
+
+        fn open_with_recent_items(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+            recent_items: Vec<super::PaletteRecentItem>,
+        ) {
             if self.palette.is_none() {
-                self.palette = Some(CommandPalette::open(window, cx, None));
+                self.palette = Some(CommandPalette::open(
+                    window,
+                    cx,
+                    None,
+                    recent_items,
+                    Vec::new(),
+                ));
             }
             cx.notify();
         }
@@ -301,9 +561,20 @@ mod tests {
             let closed = self.closed.clone();
             let close_owner = cx.entity().downgrade();
             let confirm_owner = cx.entity().downgrade();
+            let query_owner = cx.entity().downgrade();
             let palette = self.palette.as_ref().map(|palette| {
                 palette.render(
                     cx,
+                    move |query, _, cx| {
+                        let owner = query_owner.clone();
+                        let query = query.to_string();
+                        let _ = owner.update(cx, |harness, cx| {
+                            if let Some(palette) = harness.palette.as_mut() {
+                                palette.set_query_results(query, Vec::new());
+                            }
+                            cx.notify();
+                        });
+                    },
                     move |command, window, cx| {
                         let owner = confirm_owner.clone();
                         let confirmed = confirmed.clone();
@@ -391,6 +662,44 @@ mod tests {
         assert_eq!(*confirmed.borrow(), Some(PaletteCommand::Settings));
     }
 
+    #[gpui_kit::test]
+    fn filtered_recent_row_confirms_its_original_connection_index(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (harness, cx) = cx.add_window_view(|_, _| PaletteHarness {
+            palette: None,
+            confirmed: Rc::new(RefCell::new(None)),
+            closed: Rc::new(Cell::new(false)),
+        });
+        let confirmed = harness.read_with(cx, |harness, _| harness.confirmed.clone());
+
+        cx.update(|window, cx| {
+            let _ = harness.update(cx, |harness, cx| {
+                harness.open_with_recent_items(
+                    window,
+                    cx,
+                    vec![
+                        super::PaletteRecentItem {
+                            label: "Alpha".into(),
+                            keywords: vec!["alpha-host".into()],
+                        },
+                        super::PaletteRecentItem {
+                            label: "Beta".into(),
+                            keywords: vec!["beta-host".into()],
+                        },
+                    ],
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(*confirmed.borrow(), Some(PaletteCommand::OpenRecent(1)));
+    }
+
     #[test]
     fn registry_exposes_every_command_exactly_once() {
         let registered: HashSet<_> = ACTIONS.iter().map(|action| action.command).collect();
@@ -409,14 +718,31 @@ mod tests {
 
     #[test]
     fn every_row_maps_back_to_its_command() {
+        let action_indices: Vec<_> = (0..ACTIONS.len()).collect();
         for (row, action) in ACTIONS.iter().enumerate() {
             assert_eq!(
-                command_at(IndexPath::new(row).section(0)),
+                command_at(IndexPath::new(row).section(2), &[], 0, &action_indices),
                 Some(action.command)
             );
         }
-        assert_eq!(command_at(IndexPath::new(ACTIONS.len()).section(0)), None);
-        assert_eq!(command_at(IndexPath::new(0).section(1)), None);
+        assert_eq!(
+            command_at(
+                IndexPath::new(ACTIONS.len()).section(2),
+                &[],
+                0,
+                &action_indices
+            ),
+            None
+        );
+        assert_eq!(command_at(IndexPath::new(0).section(0), &[], 0, &[]), None);
+        assert_eq!(
+            command_at(IndexPath::new(1).section(0), &[0, 1], 0, &[]),
+            Some(PaletteCommand::OpenRecent(1))
+        );
+        assert_eq!(
+            command_at(IndexPath::new(0).section(1), &[], 1, &[]),
+            Some(PaletteCommand::OpenConnection(0))
+        );
     }
 
     #[test]
@@ -433,5 +759,51 @@ mod tests {
                 action.command
             );
         }
+    }
+
+    #[test]
+    fn palette_tag_results_match_all_required_tags() {
+        let mut both = sshterm_core::vault::Connection::default();
+        both.id = "both".into();
+        both.name = "Primary".into();
+        both.tags = vec!["prod".into(), "database".into()];
+        let mut one = sshterm_core::vault::Connection::default();
+        one.id = "one".into();
+        one.name = "Secondary".into();
+        one.tags = vec!["prod".into()];
+
+        assert_eq!(
+            matching_connections([&both, &one].into_iter(), "#prod #database")
+                .iter()
+                .map(|connection| connection.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both"]
+        );
+        assert_eq!(
+            matching_connections([&both, &one].into_iter(), "#prod #")
+                .iter()
+                .map(|connection| connection.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both", "one"]
+        );
+        assert_eq!(
+            matching_connections([&both, &one].into_iter(), "#prod #database #")
+                .iter()
+                .map(|connection| connection.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both"]
+        );
+    }
+
+    #[test]
+    fn palette_tag_suggestions_replace_the_active_hash_fragment() {
+        let tags = vec!["database".into(), "prod".into(), "production".into()];
+        assert_eq!(suggest_tags("host #pro", &tags), vec!["prod", "production"]);
+        assert_eq!(
+            suggest_tags("#prod #", &tags),
+            vec!["database", "production"]
+        );
+        assert_eq!(apply_tag_suggestion("host #pro", "prod"), "host #prod");
+        assert_eq!(apply_tag_suggestion("host", "database"), "host #database");
     }
 }

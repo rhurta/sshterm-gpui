@@ -24,9 +24,12 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   keyboard-first palette over the workspace's existing actions. Query focus,
   Up/Down selection, Enter execution, Escape dismissal and focus restoration are
   covered in [docs/productivity-pd1.md](docs/productivity-pd1.md).
-- PD2–PD6 — connection metadata/recent history, selective broadcast, workspaces,
-  script runner and post-login expectations. Not started; each needs its own
-  approval.
+- **PD2 — Connection metadata and recents (implemented).** Encrypted connection
+  tags and notes, tag-aware tree search, config-backed recent connections in the
+  tree and command palette, and a clear-recents action are documented in
+  [docs/productivity-pd2.md](docs/productivity-pd2.md).
+- PD3–PD6 — selective broadcast, workspaces, script runner and post-login
+  expectations. Not started; each needs its own approval.
 
 ## Development and validation
 

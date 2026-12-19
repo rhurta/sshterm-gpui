@@ -16,7 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::{
@@ -29,13 +29,13 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px,
 };
 use sshterm_core::store;
-use sshterm_core::vault::{Auth, Colors, Connection, SftpOptions, TreeNode, Tunnel, Vault, VaultData};
+use sshterm_core::vault::{
+    Auth, Colors, Connection, SftpOptions, TreeNode, Tunnel, Vault, VaultData,
+};
 use sshterm_core::vault_service::{self, VaultState};
 use tokio::runtime::Handle;
 
-use crate::connection_dialog::{
-    self, AuthKind, IDENTITY_PRESETS, auth_method_labels, next_auth,
-};
+use crate::connection_dialog::{self, AuthKind, IDENTITY_PRESETS, auth_method_labels, next_auth};
 use crate::file_picker;
 use crate::i18n;
 use crate::theme;
@@ -64,6 +64,8 @@ enum Field {
     Bg,
     SftpPort,
     SftpDir,
+    Tags,
+    Notes,
     AuthMethod,
     Highlight,
     Protected,
@@ -192,6 +194,8 @@ struct NodeValues {
     protected: bool,
     highlight: Vec<String>,
     color: Option<String>,
+    tags: Vec<String>,
+    notes: String,
 }
 
 impl NodeValues {
@@ -214,6 +218,8 @@ impl NodeValues {
             protected: false,
             highlight,
             color,
+            tags: Vec::new(),
+            notes: String::new(),
         }
     }
 }
@@ -240,6 +246,8 @@ struct Fields {
     bg: Entity<InputState>,
     sftp_port: Entity<InputState>,
     sftp_dir: Entity<InputState>,
+    tags: Entity<InputState>,
+    notes: Entity<TextareaState>,
     protected: Rc<Cell<bool>>,
     auth: Entity<ComboboxState<SearchableVec<String>>>,
     highlight: Entity<ComboboxState<SearchableVec<String>>>,
@@ -248,7 +256,7 @@ struct Fields {
 
 impl Fields {
     /// The text inputs in row order, tagged with the field they edit.
-    fn text_inputs(&self) -> [(Field, &Entity<InputState>); 11] {
+    fn text_inputs(&self) -> [(Field, &Entity<InputState>); 12] {
         [
             (Field::Name, &self.name),
             (Field::Host, &self.host),
@@ -261,6 +269,7 @@ impl Fields {
             (Field::Bg, &self.bg),
             (Field::SftpPort, &self.sftp_port),
             (Field::SftpDir, &self.sftp_dir),
+            (Field::Tags, &self.tags),
         ]
     }
 }
@@ -301,9 +310,7 @@ impl PropertiesPanel {
         workspace: WeakEntity<Workspace>,
         rt: Handle,
     ) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::tr("props.search"))
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr("props.search")));
         let mut this = Self {
             vault,
             workspace,
@@ -428,9 +435,19 @@ impl PropertiesPanel {
             kind: values.kind,
             auth_choice: values.auth,
             name: input(window, cx, &values.name, &i18n::tr("props.display_name")),
-            host: input(window, cx, &values.host, &i18n::tr("props.host_placeholder")),
+            host: input(
+                window,
+                cx,
+                &values.host,
+                &i18n::tr("props.host_placeholder"),
+            ),
             port: input(window, cx, &values.port, "22"),
-            user: input(window, cx, &values.user, &i18n::tr("props.user_placeholder")),
+            user: input(
+                window,
+                cx,
+                &values.user,
+                &i18n::tr("props.user_placeholder"),
+            ),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(password_placeholder(values.auth))
@@ -458,6 +475,13 @@ impl PropertiesPanel {
                 &values.sftp_dir,
                 &i18n::tr("props.start_folder_placeholder"),
             ),
+            tags: input(
+                window,
+                cx,
+                &Connection::format_tag_text(&values.tags),
+                &i18n::tr("props.tags_placeholder"),
+            ),
+            notes: cx.new(|cx| TextareaState::new(window, cx).default_value(values.notes.clone())),
             protected: Rc::new(Cell::new(values.protected)),
             auth: cx.new(|cx| {
                 ComboboxState::new(
@@ -489,8 +513,8 @@ impl PropertiesPanel {
 
         let mut subscriptions = Vec::new();
         for (field, entity) in fields.text_inputs() {
-            subscriptions.push(cx.subscribe(entity, move |this, _, event: &InputEvent, cx| {
-                match event {
+            subscriptions.push(
+                cx.subscribe(entity, move |this, _, event: &InputEvent, cx| match event {
                     InputEvent::Focus => this.editing = Some(field),
                     InputEvent::Blur => {
                         if this.editing == Some(field) {
@@ -500,9 +524,23 @@ impl PropertiesPanel {
                     }
                     InputEvent::PressEnter { .. } => this.commit(cx),
                     InputEvent::Change => {}
-                }
-            }));
+                }),
+            );
         }
+        subscriptions.push(cx.subscribe(
+            &fields.notes,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Focus => this.editing = Some(Field::Notes),
+                InputEvent::Blur => {
+                    if this.editing == Some(Field::Notes) {
+                        this.editing = None;
+                    }
+                    this.commit(cx);
+                }
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {}
+            },
+        ));
         subscriptions.push(cx.subscribe(
             &fields.auth,
             |this, _, event: &ComboboxEvent<SearchableVec<String>>, cx| {
@@ -582,7 +620,7 @@ impl PropertiesPanel {
         let result = {
             let mut guard = vault_service::lock_state(&self.vault);
             match guard.as_mut() {
-                    None => Err(i18n::tr("props.error.locked")),
+                None => Err(i18n::tr("props.error.locked")),
                 Some(vault) => match fields.kind {
                     Kind::Connection => save_connection(vault, &fields, cx),
                     Kind::Folder => save_folder(vault, &fields, cx),
@@ -641,9 +679,8 @@ impl PropertiesPanel {
                 true
             }
             Err(code) => {
-                self.save_error = Some(
-                    i18n::tr_with("props.error.identity_color", "code", code).into(),
-                );
+                self.save_error =
+                    Some(i18n::tr_with("props.error.identity_color", "code", code).into());
                 cx.notify();
                 false
             }
@@ -652,7 +689,12 @@ impl PropertiesPanel {
 
     /// Mirror a color chosen from the presets or the clear action into the
     /// picker, which does not emit a change for values set from outside.
-    fn sync_color_picker(&mut self, color: Option<Hsla>, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_color_picker(
+        &mut self,
+        color: Option<Hsla>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(fields) = self.fields.clone() else {
             return;
         };
@@ -696,6 +738,7 @@ fn sync_inputs(
     cx: &mut App,
 ) {
     let secret = secret_for(values, values.auth);
+    let tags = Connection::format_tag_text(&values.tags);
     let pairs = [
         (Field::Name, &fields.name, values.name.as_str()),
         (Field::Host, &fields.host, values.host.as_str()),
@@ -703,26 +746,41 @@ fn sync_inputs(
         (Field::User, &fields.user, values.user.as_str()),
         (Field::Password, &fields.password, secret.as_str()),
         (Field::KeyPath, &fields.key_path, values.key_path.as_str()),
-        (Field::Keepalive, &fields.keepalive, values.keepalive.as_str()),
+        (
+            Field::Keepalive,
+            &fields.keepalive,
+            values.keepalive.as_str(),
+        ),
         (Field::Fg, &fields.fg, values.fg.as_str()),
         (Field::Bg, &fields.bg, values.bg.as_str()),
-        (Field::SftpPort, &fields.sftp_port, values.sftp_port.as_str()),
+        (
+            Field::SftpPort,
+            &fields.sftp_port,
+            values.sftp_port.as_str(),
+        ),
         (Field::SftpDir, &fields.sftp_dir, values.sftp_dir.as_str()),
+        (Field::Tags, &fields.tags, tags.as_str()),
     ];
     for (field, entity, value) in pairs {
         if editing == Some(field) || entity.read(cx).value().as_ref() == value {
             continue;
         }
+        if editing != Some(Field::Notes) && fields.notes.read(cx).value().as_ref() != values.notes {
+            fields.notes.update(cx, |input, cx| {
+                input.set_value(values.notes.clone(), window, cx)
+            });
+        }
         entity.update(cx, |input, cx| input.set_value(value, window, cx));
     }
     // Another surface may have switched the auth method: follow it here too.
     // `set_selected_values` emits no change event, so this cannot loop.
-    if fields.auth.read(cx).selected_value().as_deref() != Some(values.auth.display_label().as_str())
+    if fields.auth.read(cx).selected_value().as_deref()
+        != Some(values.auth.display_label().as_str())
     {
         let labels = [values.auth.display_label()];
-        fields
-            .auth
-            .update(cx, |state, cx| state.set_selected_values(&labels, window, cx));
+        fields.auth.update(cx, |state, cx| {
+            state.set_selected_values(&labels, window, cx)
+        });
     }
 }
 
@@ -730,21 +788,19 @@ fn sync_inputs(
 fn node_values(data: &VaultData, id: &str) -> Option<NodeValues> {
     if let Some(conn) = data.connections.get(id) {
         let (auth, password, passphrase, key_path) = match &conn.auth {
-            Auth::Password { password } => {
-                (AuthKind::Password, password.clone(), String::new(), String::new())
-            }
+            Auth::Password { password } => (
+                AuthKind::Password,
+                password.clone(),
+                String::new(),
+                String::new(),
+            ),
             Auth::Key { path, passphrase } => (
                 AuthKind::Key,
                 String::new(),
                 passphrase.clone().unwrap_or_default(),
                 path.clone(),
             ),
-            Auth::Agent => (
-                AuthKind::Agent,
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            Auth::Agent => (AuthKind::Agent, String::new(), String::new(), String::new()),
         };
         let sftp = conn.sftp.as_ref();
         return Some(NodeValues {
@@ -758,8 +814,16 @@ fn node_values(data: &VaultData, id: &str) -> Option<NodeValues> {
             passphrase,
             key_path,
             keepalive: conn.keepalive_secs.to_string(),
-            fg: conn.colors.as_ref().map(|c| c.fg.clone()).unwrap_or_default(),
-            bg: conn.colors.as_ref().map(|c| c.bg.clone()).unwrap_or_default(),
+            fg: conn
+                .colors
+                .as_ref()
+                .map(|c| c.fg.clone())
+                .unwrap_or_default(),
+            bg: conn
+                .colors
+                .as_ref()
+                .map(|c| c.bg.clone())
+                .unwrap_or_default(),
             sftp_port: sftp
                 .and_then(|options| options.port)
                 .map(|port| port.to_string())
@@ -770,6 +834,8 @@ fn node_values(data: &VaultData, id: &str) -> Option<NodeValues> {
             protected: conn.protected,
             highlight: conn.highlight.clone(),
             color: conn.identity_color.clone(),
+            tags: conn.tags.clone(),
+            notes: conn.notes.clone(),
         });
     }
     find_folder(&data.tree, id)
@@ -896,6 +962,12 @@ fn save_connection(vault: &mut Vault, fields: &Fields, cx: &App) -> Result<(), S
     conn.sftp = next_sftp(&text(&fields.sftp_port, cx), &text(&fields.sftp_dir, cx))?;
     conn.highlight = fields.highlight.read(cx).selected_values();
     conn.protected = fields.protected.get();
+    conn.tags = Connection::parse_tag_text(&text(&fields.tags, cx))
+        .map_err(|code| i18n::tr_code("props.validation.tag.", code))?;
+    let notes = fields.notes.read(cx).value().to_string();
+    Connection::validate_note_text(&notes)
+        .map_err(|code| i18n::tr_code("props.validation.note.", code))?;
+    conn.notes = notes;
     store::conn_upsert(vault, conn, None)
 }
 
@@ -1025,6 +1097,16 @@ fn connection_view(data: &VaultData, conn: &Connection) -> ConnectionView {
             i18n::tr("props.no")
         },
     ));
+    rows.push(PropertyRow::editable(
+        i18n::tr("props.tags"),
+        Field::Tags,
+        Connection::format_tag_text(&conn.tags),
+    ));
+    rows.push(PropertyRow::editable(
+        i18n::tr("props.notes"),
+        Field::Notes,
+        conn.notes.clone(),
+    ));
 
     for (index, tunnel) in conn.tunnels.iter().enumerate() {
         let (value, description, enabled) = match tunnel {
@@ -1125,11 +1207,8 @@ fn connection_view(data: &VaultData, conn: &Connection) -> ConnectionView {
         join_or_none(&highlight),
     ));
 
-    let effective_color = store::tree::resolve_identity_color(
-        &data.tree,
-        &conn.id,
-        conn.identity_color.as_deref(),
-    );
+    let effective_color =
+        store::tree::resolve_identity_color(&data.tree, &conn.id, conn.identity_color.as_deref());
     ConnectionView {
         id: conn.id.clone(),
         rows,
@@ -1378,6 +1457,52 @@ fn label_cell(label: impl Into<SharedString>, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+fn tags_cell(input: &Entity<InputState>, theme: &Theme) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(Input::new(input))
+        .child(
+            div()
+                .text_size(px(theme::text::META))
+                .text_color(theme.muted_foreground)
+                .child(i18n::tr("props.tags_hint")),
+        )
+        .into_any_element()
+}
+
+fn notes_cell(
+    input: &Entity<TextareaState>,
+    theme: &Theme,
+    cx: &Context<PropertiesPanel>,
+) -> AnyElement {
+    let bytes = input.read(cx).value().len();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            Textarea::new(input)
+                .h(px(96.))
+                .aria_label(i18n::tr("props.notes")),
+        )
+        .child(
+            div()
+                .text_size(px(theme::text::META))
+                .text_color(if bytes > Connection::note_limit_bytes() {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                })
+                .child(
+                    i18n::tr_with("props.note_bytes", "current", bytes)
+                        .replace("%{limit}", &Connection::note_limit_bytes().to_string()),
+                ),
+        )
+        .into_any_element()
+}
+
 /// A text input stretched across the value column.
 fn text_cell(input: &Entity<InputState>) -> AnyElement {
     div()
@@ -1416,6 +1541,8 @@ fn property_row(
         Some(Field::Bg) => text_cell(&fields.bg),
         Some(Field::SftpPort) => text_cell(&fields.sftp_port),
         Some(Field::SftpDir) => text_cell(&fields.sftp_dir),
+        Some(Field::Tags) => tags_cell(&fields.tags, theme),
+        Some(Field::Notes) => notes_cell(&fields.notes, theme, cx),
         Some(Field::Password) => password_cell(fields, reveal, cx),
         Some(Field::Passphrase) => password_cell(fields, reveal, cx),
         Some(Field::KeyPath) => key_path_cell(fields, cx),
@@ -1473,11 +1600,7 @@ fn property_row(
 }
 
 /// The masked secret field (password or key passphrase) with its reveal toggle.
-fn password_cell(
-    fields: &Fields,
-    reveal: bool,
-    cx: &mut Context<PropertiesPanel>,
-) -> AnyElement {
+fn password_cell(fields: &Fields, reveal: bool, cx: &mut Context<PropertiesPanel>) -> AnyElement {
     let secret = fields.password.clone();
     h_flex()
         .flex_1()
@@ -1489,7 +1612,11 @@ fn password_cell(
             Button::new("properties-reveal-password")
                 .ghost()
                 .small()
-                .icon(if reveal { IconName::EyeOff } else { IconName::Eye })
+                .icon(if reveal {
+                    IconName::EyeOff
+                } else {
+                    IconName::Eye
+                })
                 .tooltip(if reveal {
                     i18n::tr("props.hide_secret")
                 } else {
@@ -1533,11 +1660,12 @@ fn key_path_cell(fields: &Fields, cx: &mut Context<PropertiesPanel>) -> AnyEleme
                         crate::i18n::tr("editor.choose_key_file"),
                         start,
                         move |window, cx, chosen| {
-                        let _ = weak.update(cx, |this, cx| {
-                            input.update(cx, |input, cx| input.set_value(chosen, window, cx));
-                            this.commit(cx);
-                        });
-                    });
+                            let _ = weak.update(cx, |this, cx| {
+                                input.update(cx, |input, cx| input.set_value(chosen, window, cx));
+                                this.commit(cx);
+                            });
+                        },
+                    );
                 })),
         )
         .into_any_element()
@@ -1873,7 +2001,10 @@ mod tests {
         assert_eq!(&*row(&view.rows, "Name").value, "Web");
         assert_eq!(&*row(&view.rows, "Items").value, "1");
         assert!(row(&view.rows, "Items").field.is_none());
-        assert_eq!(row(&view.rows, "Highlight sets").field, Some(Field::Highlight));
+        assert_eq!(
+            row(&view.rows, "Highlight sets").field,
+            Some(Field::Highlight)
+        );
         assert_eq!(&*row(&view.rows, "Highlight sets").value, "errors");
         assert!(view.rows.iter().all(|row| &*row.label != "Folder ID"));
         assert_eq!(view.explicit_color, None);

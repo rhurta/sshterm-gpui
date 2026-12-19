@@ -14,13 +14,14 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tree::{Tree, TreeEvent, TreeItem, TreeState};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px,
 };
+use sshterm_core::config::RecentConnection;
 use sshterm_core::store::{self, tree::SearchHit};
 use sshterm_core::vault::{Connection, TreeNode};
 use sshterm_core::vault_service::{self, VaultState};
@@ -33,6 +34,14 @@ use crate::workspace::{LocalShell, OpenRequest, Workspace};
 /// Floating label following a connection row dragged onto the dock.
 struct DragConnectionPreview {
     label: SharedString,
+}
+
+fn connection_detail(connection: &Connection) -> String {
+    let address = format!(
+        "{}@{}:{}",
+        connection.user, connection.host, connection.port
+    );
+    address
 }
 
 impl Render for DragConnectionPreview {
@@ -55,11 +64,19 @@ struct RowMeta {
     color: Option<Hsla>,
     count: Option<usize>,
     detail: Option<String>,
+    tags: Vec<String>,
+    note_preview: Option<String>,
     local: bool,
     // TreeItem::is_folder() only reports "has children", so empty folders
     // would render and behave like connection leaves without this flag.
     folder: bool,
+    /// Synthetic folder that groups recent connections and offers clearing.
+    recents: bool,
 }
+
+/// Stable id of the folder-like recents section inserted at the top of the
+/// tree. It is presentation-only and never persisted as a vault folder.
+const RECENTS_ID: &str = "__recents__";
 
 /// A plain typed character should move focus to the search box. Modified
 /// keystrokes and navigation keys are left to the tree and the input.
@@ -92,7 +109,11 @@ pub struct ConnectionTree {
     tree_state: Entity<TreeState>,
     expanded: BTreeMap<String, bool>,
     meta: BTreeMap<String, RowMeta>,
+    recent_connections: Vec<RecentConnection>,
+    recent_expanded: bool,
     query: String,
+    tag_suggestions: Vec<String>,
+    tag_suggestions_active: bool,
     vault_empty: bool,
     focus_handle: FocusHandle,
     // GPUI resets its click counter when the tree re-renders on selection, so
@@ -112,6 +133,7 @@ impl ConnectionTree {
         workspace: WeakEntity<Workspace>,
         rt: tokio::runtime::Handle,
         expanded: BTreeMap<String, bool>,
+        recent_connections: Vec<RecentConnection>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr("tree.search")));
         let tree_state = cx.new(|cx| TreeState::new(cx));
@@ -123,7 +145,11 @@ impl ConnectionTree {
             tree_state,
             expanded,
             meta: BTreeMap::new(),
+            recent_connections,
+            recent_expanded: true,
             query: String::new(),
+            tag_suggestions: Vec::new(),
+            tag_suggestions_active: false,
             vault_empty: true,
             focus_handle: cx.focus_handle(),
             click_gate: std::rc::Rc::new(std::cell::RefCell::new(None)),
@@ -146,6 +172,11 @@ impl ConnectionTree {
                     TreeEvent::Expanded(id) => (id.to_string(), true),
                     TreeEvent::Collapsed(id) => (id.to_string(), false),
                 };
+                if id == RECENTS_ID {
+                    this.recent_expanded = expanded;
+                    cx.notify();
+                    return;
+                }
                 this.expanded.insert(id.clone(), expanded);
                 let _ = workspace.update(cx, |ws, _| {
                     ws.set_folder_expanded(id, expanded);
@@ -223,46 +254,81 @@ impl ConnectionTree {
             .selected_item()
             .map(|item| item.id.to_string());
         let mut meta = BTreeMap::new();
-        let vault_items = {
+        let (vault_items, recent_items, saved_tags) = {
             let guard = vault_service::lock_state(&self.vault);
             match guard.as_ref() {
-                Some(vault) if self.query.trim().is_empty() => build_items(
-                    &vault.data.tree,
-                    &vault.data.tree,
-                    &vault.data.connections,
-                    &self.expanded,
-                    &mut meta,
-                ),
-                Some(vault) => store::search(vault, &self.query)
-                    .into_iter()
-                    .map(|hit| {
-                        if let Some(conn) = vault.data.connections.get(&hit.id) {
-                            meta.insert(hit.id.clone(), connection_meta(vault, conn));
-                        }
-                        search_item(hit)
-                    })
-                    .collect(),
-                None => Vec::new(),
+                Some(vault) => {
+                    let items = if self.query.trim().is_empty() {
+                        build_items(
+                            &vault.data.tree,
+                            &vault.data.tree,
+                            &vault.data.connections,
+                            &self.expanded,
+                            &mut meta,
+                        )
+                    } else {
+                        search_connections(vault, &self.query, &mut meta)
+                    };
+                    let recents: Vec<(String, String)> = self
+                        .recent_connections
+                        .iter()
+                        .filter_map(|recent| {
+                            vault.data.connections.get(&recent.id).map(|connection| {
+                                meta.entry(recent.id.clone())
+                                    .or_insert_with(|| connection_meta(vault, connection));
+                                (recent.id.clone(), connection.name.clone())
+                            })
+                        })
+                        .collect();
+                    let tags = saved_tags(&vault.data.connections);
+                    (items, recents, tags)
+                }
+                None => (Vec::new(), Vec::new(), Vec::new()),
             }
         };
+        self.tag_suggestions_active = active_tag_fragment(&self.query).is_some();
+        self.tag_suggestions = if self.tag_suggestions_active {
+            suggest_tags(&self.query, &saved_tags)
+        } else {
+            Vec::new()
+        };
         self.vault_empty = vault_items.is_empty();
-        // Built-in local shells lead the tree and are not part of the vault,
-        // so no rename/delete path can reach them.
+        let searching = !self.query.trim().is_empty();
+        let mut items: Vec<TreeItem> = Vec::new();
+        // Recents sit at the top of the tree as a presentation-only folder
+        // when there is no search, matching the old standalone section's place.
+        if !searching && !recent_items.is_empty() {
+            meta.insert(
+                RECENTS_ID.to_string(),
+                RowMeta {
+                    count: Some(recent_items.len()),
+                    folder: true,
+                    recents: true,
+                    ..Default::default()
+                },
+            );
+            items.push(recents_tree_item(&recent_items, self.recent_expanded));
+        }
+        // Built-in local shells lead the vault tree and are not part of the
+        // vault, so no rename/delete path can reach them.
         let query = self.query.trim().to_lowercase();
-        let mut items: Vec<TreeItem> = LocalShell::ALL
-            .into_iter()
-            .filter(|shell| query.is_empty() || shell.tab_name().to_lowercase().contains(&query))
-            .map(|shell| {
-                meta.insert(
-                    shell.tree_id().to_string(),
-                    RowMeta {
-                        local: true,
-                        ..Default::default()
-                    },
-                );
-                TreeItem::new(shell.tree_id(), shell.tab_name())
-            })
-            .collect();
+        items.extend(
+            LocalShell::ALL
+                .into_iter()
+                .filter(|shell| {
+                    query.is_empty() || shell.tab_name().to_lowercase().contains(&query)
+                })
+                .map(|shell| {
+                    meta.insert(
+                        shell.tree_id().to_string(),
+                        RowMeta {
+                            local: true,
+                            ..Default::default()
+                        },
+                    );
+                    TreeItem::new(shell.tree_id(), shell.tab_name())
+                }),
+        );
         items.extend(vault_items);
         self.meta = meta;
         self.tree_state.update(cx, |state, cx| {
@@ -274,6 +340,15 @@ impl ConnectionTree {
                 state.set_selected_index(Some(ix), cx);
             }
         });
+    }
+
+    pub fn set_recent_connections(
+        &mut self,
+        recent_connections: Vec<RecentConnection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.recent_connections = recent_connections;
+        self.rebuild(cx);
     }
 }
 
@@ -288,6 +363,156 @@ fn search_item(hit: SearchHit) -> TreeItem {
     TreeItem::new(hit.id, format!("{}  ({}@{})", hit.name, hit.user, hit.host))
 }
 
+fn recents_tree_item(recent_items: &[(String, String)], expanded: bool) -> TreeItem {
+    TreeItem::new(RECENTS_ID, i18n::tr("tree.recents"))
+        .children(
+            recent_items
+                .iter()
+                .map(|(id, name)| TreeItem::new(id.clone(), name.clone())),
+        )
+        .expanded(expanded)
+}
+
+/// The trailing `#...` token being typed, if any. A trailing space ends the
+/// token so suggestions disappear once the tag is accepted.
+fn active_tag_fragment(query: &str) -> Option<&str> {
+    if query.is_empty() || query.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    query
+        .split_whitespace()
+        .last()
+        .filter(|token| token.starts_with('#'))
+}
+
+/// Saved connection tags, case-insensitively deduplicated and sorted, keeping
+/// the first spelling seen (connections are ordered by id in the vault).
+fn saved_tags(connections: &BTreeMap<String, Connection>) -> Vec<String> {
+    let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+    for connection in connections.values() {
+        for tag in &connection.tags {
+            let clean = tag.trim().trim_start_matches('#');
+            if clean.is_empty() {
+                continue;
+            }
+            by_lower
+                .entry(clean.to_lowercase())
+                .or_insert_with(|| clean.to_string());
+        }
+    }
+    by_lower.into_values().collect()
+}
+
+/// Existing tags matching the active `#` fragment, excluding tags already
+/// present as earlier filter tokens.
+fn suggest_tags(query: &str, tags: &[String]) -> Vec<String> {
+    let Some(active) = active_tag_fragment(query) else {
+        return Vec::new();
+    };
+    let prefix = active.trim_start_matches('#').to_lowercase();
+    let mut tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.last().copied() == Some(active) {
+        tokens.pop();
+    }
+    let used: std::collections::HashSet<String> = tokens
+        .into_iter()
+        .filter(|token| token.starts_with('#') && token.len() > 1)
+        .map(|token| token.trim_start_matches('#').to_lowercase())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut suggestions = Vec::new();
+    for tag in tags {
+        let clean = tag.trim().trim_start_matches('#');
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if !lower.starts_with(&prefix) || used.contains(&lower) {
+            continue;
+        }
+        if seen.insert(lower) {
+            suggestions.push(clean.to_string());
+        }
+    }
+    suggestions
+}
+
+/// Replace the trailing partial `#tag` token with the chosen tag, or append a
+/// new `#tag` token when no partial token is active.
+fn apply_tag_suggestion(query: &str, tag: &str) -> String {
+    let clean = tag.trim().trim_start_matches('#');
+    let token = format!("#{clean}");
+    if let Some(active) = active_tag_fragment(query) {
+        let start = query.len() - active.len();
+        format!("{}{}", &query[..start], token)
+    } else {
+        let trimmed = query.trim_end();
+        if trimmed.is_empty() {
+            token
+        } else {
+            format!("{trimmed} {token}")
+        }
+    }
+}
+
+fn tag_filtered_connections<'a>(
+    connections: impl Iterator<Item = &'a Connection>,
+    query: &str,
+) -> Vec<&'a Connection> {
+    connections
+        .filter(|connection| connection.matches_metadata_query(query))
+        .collect()
+}
+
+fn search_connections(
+    vault: &sshterm_core::vault::Vault,
+    query: &str,
+    meta: &mut BTreeMap<String, RowMeta>,
+) -> Vec<TreeItem> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let has_tag_filter = tokens
+        .iter()
+        .any(|token| token.starts_with('#') && token.len() > 1);
+    if has_tag_filter {
+        return tag_filtered_connections(vault.data.connections.values(), query)
+            .into_iter()
+            .map(|connection| {
+                meta.insert(connection.id.clone(), connection_meta(vault, connection));
+                search_connection_item(connection)
+            })
+            .collect();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items: Vec<TreeItem> = store::search(vault, query)
+        .into_iter()
+        .map(|hit| {
+            if let Some(connection) = vault.data.connections.get(&hit.id) {
+                meta.insert(hit.id.clone(), connection_meta(vault, connection));
+            }
+            seen.insert(hit.id.clone());
+            search_item(hit)
+        })
+        .collect();
+    for connection in vault.data.connections.values().filter(|connection| {
+        !seen.contains(&connection.id) && connection.matches_metadata_query(query)
+    }) {
+        meta.insert(connection.id.clone(), connection_meta(vault, connection));
+        items.push(search_connection_item(connection));
+    }
+    items
+}
+
+fn search_connection_item(connection: &Connection) -> TreeItem {
+    TreeItem::new(
+        connection.id.clone(),
+        format!(
+            "{}  ({}@{})",
+            connection.name, connection.user, connection.host
+        ),
+    )
+}
+
 fn connection_meta(vault: &sshterm_core::vault::Vault, conn: &Connection) -> RowMeta {
     RowMeta {
         color: store::tree::resolve_identity_color(
@@ -297,7 +522,9 @@ fn connection_meta(vault: &sshterm_core::vault::Vault, conn: &Connection) -> Row
         )
         .as_deref()
         .and_then(parse_hex),
-        detail: Some(format!("{}@{}:{}", conn.user, conn.host, conn.port)),
+        detail: Some(connection_detail(conn)),
+        tags: conn.tags.clone(),
+        note_preview: conn.note_preview().map(str::to_string),
         ..Default::default()
     }
 }
@@ -345,7 +572,9 @@ fn build_items(
                         )
                         .as_deref()
                         .and_then(parse_hex),
-                        detail: Some(format!("{}@{}:{}", conn.user, conn.host, conn.port)),
+                        detail: Some(connection_detail(conn)),
+                        tags: conn.tags.clone(),
+                        note_preview: conn.note_preview().map(str::to_string),
                         ..Default::default()
                     },
                 );
@@ -768,7 +997,7 @@ impl Render for ConnectionTree {
             .read(cx)
             .selected_entry()
             .map(|entry| entry.item().id.to_string());
-        if let Some(id) = selected {
+        if let Some(id) = selected.filter(|id| id != RECENTS_ID) {
             let changed = self.reported_selection.borrow().as_deref() != Some(id.as_str());
             if changed {
                 *self.reported_selection.borrow_mut() = Some(id.clone());
@@ -886,6 +1115,50 @@ impl Render for ConnectionTree {
             .unwrap_or_default();
         let empty = self.tree_state.read(cx).entry(0).is_none();
         let searching = !self.query.trim().is_empty();
+        let suggestions_active = self.tag_suggestions_active;
+        let suggestions = self.tag_suggestions.clone();
+        let suggestion_query = self.query.clone();
+        let suggestions_section = if suggestions_active {
+            let mut section = v_flex().px_2().pb_2().gap_1().child(
+                div()
+                    .text_size(px(text::META))
+                    .text_color(theme.muted_foreground)
+                    .child(i18n::tr("tree.tag_suggestions")),
+            );
+            if suggestions.is_empty() {
+                section = section.child(
+                    div()
+                        .text_size(px(text::META))
+                        .text_color(theme.muted_foreground)
+                        .child(i18n::tr("tree.no_tag_suggestions")),
+                );
+            } else {
+                let mut chips = h_flex().gap_1().flex_wrap();
+                for tag in suggestions {
+                    let picked_tag = tag.clone();
+                    let base_query = suggestion_query.clone();
+                    chips = chips.child(
+                        Button::new(SharedString::from(format!("tree-tag-suggestion-{tag}")))
+                            .ghost()
+                            .small()
+                            .label(format!("#{tag}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let next = apply_tag_suggestion(&base_query, &picked_tag);
+                                this.search.update(cx, |input, cx| {
+                                    input.set_value(next.clone(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                                this.query = next;
+                                this.rebuild(cx);
+                            })),
+                    );
+                }
+                section = section.child(chips);
+            }
+            section.into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         v_flex()
             .track_focus(&self.focus_handle)
@@ -937,6 +1210,7 @@ impl Render for ConnectionTree {
                         .cleanable(true),
                 ),
             )
+            .child(suggestions_section)
             .child(if empty {
                 div()
                     .flex_1()
@@ -1003,9 +1277,11 @@ impl Render for ConnectionTree {
                             let label = entry.item().label.clone();
                             let row = meta.get(&id).cloned().unwrap_or_default();
                             let is_folder = row.folder;
+                            let is_recents = row.recents;
                             let is_live = live.contains(&id);
                             let workspace = workspace.clone();
                             let click_workspace = workspace.clone();
+                            let clear_workspace = workspace.clone();
                             let open_id = id.clone();
                             let select_id = id.clone();
                             let gate = click_gate.clone();
@@ -1022,7 +1298,7 @@ impl Render for ConnectionTree {
                                 // uniform_list pitches every row at the first
                                 // row's height; two-line connection rows need
                                 // the same fixed height or they overlap.
-                                .h(px(40.))
+                                .h(px(52.))
                                 // The identity color is an edge marker, never a
                                 // row fill, so it cannot cover the selection.
                                 .when(selected, |item| {
@@ -1036,9 +1312,13 @@ impl Render for ConnectionTree {
                                 .on_click(move |_, window, cx| {
                                     // A single click selects the row for the
                                     // properties pane; a double click opens it.
-                                    let _ = click_workspace.update(cx, |ws, cx| {
-                                        ws.select_node(select_id.clone(), window, cx)
-                                    });
+                                    // The synthetic recents folder has no vault
+                                    // node to select.
+                                    if !is_recents {
+                                        let _ = click_workspace.update(cx, |ws, cx| {
+                                            ws.select_node(select_id.clone(), window, cx)
+                                        });
+                                    }
                                     if is_folder {
                                         return;
                                     }
@@ -1062,23 +1342,25 @@ impl Render for ConnectionTree {
                                         *gate = Some((open_id.clone(), now));
                                     }
                                 })
-                                .on_drag(
-                                    gpui_kit::component::dock::AnyDrag::new(
-                                        crate::workspace::DragConnection {
-                                            id: id.clone(),
-                                            folder: is_folder,
+                                .when(!is_recents, |item| {
+                                    item.on_drag(
+                                        gpui_kit::component::dock::AnyDrag::new(
+                                            crate::workspace::DragConnection {
+                                                id: id.clone(),
+                                                folder: is_folder,
+                                            },
+                                        ),
+                                        {
+                                            let preview_label = label.clone();
+                                            move |_, _, _, cx| {
+                                                cx.new(|_| DragConnectionPreview {
+                                                    label: preview_label.clone(),
+                                                })
+                                            }
                                         },
-                                    ),
-                                    {
-                                        let preview_label = label.clone();
-                                        move |_, _, _, cx| {
-                                            cx.new(|_| DragConnectionPreview {
-                                                label: preview_label.clone(),
-                                            })
-                                        }
-                                    },
-                                )
-                                .when(is_folder, |item| {
+                                    )
+                                })
+                                .when(is_folder && !is_recents, |item| {
                                     let vault = drop_vault.clone();
                                     let workspace = workspace.clone();
                                     let target = id.clone();
@@ -1146,6 +1428,36 @@ impl Render for ConnectionTree {
                                                                 .truncate()
                                                                 .child(label),
                                                         )
+                                                       .when_some(
+                                                           row.note_preview.clone(),
+                                                           |this, preview| {
+                                                               let note_id = format!("note-{id}");
+                                                               let preview: SharedString =
+                                                                   preview.into();
+                                                               this.child(
+                                                                   div()
+                                                                       .id(note_id)
+                                                                       .child(
+                                                                           Icon::new(
+                                                                               IconName::FileText,
+                                                                           )
+                                                                           .size_3()
+                                                                           .text_color(
+                                                                               cx.theme()
+                                                                                   .muted_foreground,
+                                                                           ),
+                                                                       )
+                                                                       .tooltip(move |_, cx| {
+                                                                           cx.new(|_| {
+                                                                               gpui_kit::component::tooltip::Tooltip::new(
+                                                                                   preview.clone(),
+                                                                               )
+                                                                           })
+                                                                           .into()
+                                                                       }),
+                                                               )
+                                                           },
+                                                       )
                                                         .when(is_live, |this| {
                                                             this.child(
                                                                 div()
@@ -1153,7 +1465,7 @@ impl Render for ConnectionTree {
                                                                     .rounded_full()
                                                                     .bg(cx.theme().success),
                                                             )
-                                                        }),
+                                                        })
                                                 )
                                                 .when_some(row.detail, |this, detail| {
                                                     this.child(
@@ -1163,6 +1475,37 @@ impl Render for ConnectionTree {
                                                             .truncate()
                                                             .child(detail),
                                                     )
+                                                })
+                                                .when(!row.tags.is_empty(), |this| {
+                                                    let tags = row.tags.clone();
+                                                    let mut chips = h_flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .overflow_hidden();
+                                                    for tag in tags.iter().take(3) {
+                                                        chips = chips.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(cx.theme().radius)
+                                                                .bg(cx.theme().muted)
+                                                                .text_size(px(text::META))
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(format!("#{tag}")),
+                                                        );
+                                                    }
+                                                    if tags.len() > 3 {
+                                                        chips = chips.child(
+                                                            div()
+                                                                .text_size(px(text::META))
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(format!("+{}", tags.len() - 3)),
+                                                        );
+                                                    }
+                                                    this.child(chips)
                                                 }),
                                         )
                                         .when_some(row.count, |this, count| {
@@ -1179,6 +1522,29 @@ impl Render for ConnectionTree {
                                                     .size_3()
                                                     .text_color(cx.theme().muted_foreground),
                                             )
+                                        })
+                                        .when(row.recents, |this| {
+                                            this.child(
+                                                Button::new("tree-clear-recents")
+                                                    .ghost()
+                                                    .size(px(24.))
+                                                    .px_0()
+                                                    .child(
+                                                        Icon::new(
+                                                            gpui_kit::assets::IconName::Trash,
+                                                        )
+                                                        .size(px(ICON_ROW)),
+                                                    )
+                                                    .tooltip(i18n::tr("tree.clear_recents"))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = clear_workspace.update(
+                                                            cx,
+                                                            |ws, cx| {
+                                                                ws.clear_recent_connections(cx)
+                                                            },
+                                                        );
+                                                    }),
+                                            )
                                         }),
                                 )
                         })
@@ -1188,6 +1554,17 @@ impl Render for ConnectionTree {
                             let workspace = menu_workspace.clone();
                             let vault = Arc::clone(&menu_vault);
                             let mut menu = menu;
+                            if id == RECENTS_ID {
+                                return menu.item(
+                                    PopupMenuItem::new(i18n::tr("tree.clear_recents")).on_click(
+                                        move |_, _, cx| {
+                                            let _ = workspace.update(cx, |ws, cx| {
+                                                ws.clear_recent_connections(cx)
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
                             if LocalShell::from_tree_id(&id).is_some() {
                                 let open_id = id.clone();
                                 return menu.item(PopupMenuItem::new(i18n::tr("tree.connect")).on_click(
@@ -1336,9 +1713,22 @@ impl Render for ConnectionTree {
 
 #[cfg(test)]
 mod tests {
-    use super::{ancestor_folders, is_type_to_search_character};
+    use std::collections::BTreeMap;
+
+    use super::{
+        RECENTS_ID, ancestor_folders, apply_tag_suggestion, is_type_to_search_character,
+        recents_tree_item, saved_tags, suggest_tags, tag_filtered_connections,
+    };
     use gpui_kit::Keystroke;
-    use sshterm_core::vault::TreeNode;
+    use sshterm_core::vault::{Connection, TreeNode};
+
+    fn connection(id: &str, tags: &[&str]) -> Connection {
+        Connection {
+            id: id.to_string(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..Connection::default()
+        }
+    }
 
     fn folder(id: &str, children: Vec<TreeNode>) -> TreeNode {
         TreeNode::Folder {
@@ -1355,7 +1745,10 @@ mod tests {
         let tree = vec![
             folder(
                 "outer",
-                vec![folder("inner", vec![TreeNode::Connection { id: "c1".into() }])],
+                vec![folder(
+                    "inner",
+                    vec![TreeNode::Connection { id: "c1".into() }],
+                )],
             ),
             TreeNode::Connection { id: "root".into() },
         ];
@@ -1396,5 +1789,122 @@ mod tests {
         let mut non_printable = Keystroke::parse("a").unwrap();
         non_printable.key_char = Some("\n".to_string());
         assert!(!is_type_to_search_character(&non_printable));
+    }
+
+    #[test]
+    fn recents_build_a_collapsible_folder_with_recent_children() {
+        let recent = vec![
+            ("c1".to_string(), "Alpha".to_string()),
+            ("c2".to_string(), "Beta".to_string()),
+        ];
+        let folder = recents_tree_item(&recent, true);
+        assert_eq!(folder.id.as_ref(), RECENTS_ID);
+        assert!(folder.is_folder());
+        assert!(folder.is_expanded());
+        assert_eq!(
+            folder
+                .children
+                .iter()
+                .map(|child| child.id.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["c1", "c2"]
+        );
+        let collapsed = recents_tree_item(&recent, false);
+        assert!(!collapsed.is_expanded());
+        assert!(collapsed.is_folder());
+    }
+
+    #[test]
+    fn tag_filtering_requires_every_tag() {
+        let connections = [
+            connection("both", &["prod", "db"]),
+            connection("prod", &["prod"]),
+            connection("db", &["db"]),
+            connection("other", &["web"]),
+        ];
+        let matches = tag_filtered_connections(connections.iter(), "#prod #db");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both"]
+        );
+        let matches = tag_filtered_connections(connections.iter(), "#PROD #DB");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both"]
+        );
+        let matches = tag_filtered_connections(connections.iter(), "#prod #");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both", "prod"]
+        );
+        let matches = tag_filtered_connections(connections.iter(), "#prod #db #");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both"]
+        );
+        let matches = tag_filtered_connections(connections.iter(), "#prod");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|conn| conn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["both", "prod"]
+        );
+    }
+
+    #[test]
+    fn saved_tags_are_deduplicated_sorted_and_come_from_connections() {
+        let mut connections = BTreeMap::new();
+        connections.insert("a".to_string(), connection("a", &["Web", "db"]));
+        connections.insert("b".to_string(), connection("b", &["db", "Prod"]));
+        connections.insert("c".to_string(), connection("c", &["#prod", "web"]));
+        assert_eq!(saved_tags(&connections), vec!["db", "Prod", "Web"]);
+        assert!(saved_tags(&BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn tag_suggestions_follow_the_active_hash_fragment() {
+        let tags = vec![
+            "db".to_string(),
+            "Prod".to_string(),
+            "prod-web".to_string(),
+            "Web".to_string(),
+        ];
+        assert_eq!(suggest_tags("#", &tags), tags);
+        assert_eq!(suggest_tags("#d", &tags), vec!["db"]);
+        assert_eq!(suggest_tags("#PR", &tags), vec!["Prod", "prod-web"]);
+        assert_eq!(suggest_tags("web #p", &tags), vec!["Prod", "prod-web"]);
+        // Earlier filter tokens are not offered again, including case-insensitively.
+        assert_eq!(suggest_tags("#prod #p", &tags), vec!["prod-web"]);
+        assert_eq!(
+            suggest_tags("#prod #", &tags),
+            vec!["db", "prod-web", "Web"]
+        );
+        // Trailing space closes the token, and plain text is not a tag query.
+        assert!(suggest_tags("#prod ", &tags).is_empty());
+        assert!(suggest_tags("prod", &tags).is_empty());
+        assert!(suggest_tags("", &tags).is_empty());
+    }
+
+    #[test]
+    fn choosing_a_tag_suggestion_adds_or_replaces_the_hash_token() {
+        assert_eq!(apply_tag_suggestion("#d", "db"), "#db");
+        assert_eq!(apply_tag_suggestion("web #d", "db"), "web #db");
+        assert_eq!(apply_tag_suggestion("web #d #p", "Prod"), "web #d #Prod");
+        assert_eq!(apply_tag_suggestion("#", "Prod"), "#Prod");
+        assert_eq!(apply_tag_suggestion("web", "db"), "web #db");
+        assert_eq!(apply_tag_suggestion("", "#db"), "#db");
     }
 }

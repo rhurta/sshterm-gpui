@@ -23,7 +23,7 @@ use gpui_kit::{
     Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _,
     Subscription, Task, WeakEntity, Window, canvas, div, img, px,
 };
-use sshterm_core::config::{AppBehaviorSettings, AppTheme, Config, WindowBackdrop};
+use sshterm_core::config::{self, AppBehaviorSettings, AppTheme, Config, WindowBackdrop};
 use sshterm_core::logger::{DebugEvent, append_debug_event};
 use sshterm_core::script_store::{ScriptsLibrary, ScriptsState};
 use sshterm_core::session::{self, SessionManager};
@@ -36,7 +36,9 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::appearance;
-use crate::command_palette::{CommandPalette, PaletteCommand};
+use crate::command_palette::{
+    CommandPalette, PaletteCommand, PaletteConnection, PaletteRecentItem, matching_connections,
+};
 use crate::connection_dialog;
 use crate::connection_tree::{ConnectionTree, open_request};
 use crate::console::{ConsolePanel, ConsoleSession};
@@ -172,6 +174,8 @@ pub struct Workspace {
     dock: Option<Entity<DockArea>>,
     console: Option<Entity<ConsolePanel>>,
     command_palette: Option<CommandPalette>,
+    palette_recent_ids: Vec<String>,
+    palette_connection_ids: Vec<String>,
     panels: Vec<WeakEntity<TerminalPanel>>,
     sftp_panels: Vec<WeakEntity<SftpPanel>>,
     empty_panel: Option<Entity<EmptyPanel>>,
@@ -371,6 +375,8 @@ impl Workspace {
             dock: None,
             console: None,
             command_palette: None,
+            palette_recent_ids: Vec::new(),
+            palette_connection_ids: Vec::new(),
             panels: Vec::new(),
             sftp_panels: Vec::new(),
             empty_panel: None,
@@ -612,6 +618,7 @@ impl Workspace {
     ) -> Result<(), String> {
         next.appearance = next.appearance.normalized();
         next.terminal = next.terminal.normalized();
+        next.recent_connections = self.config.recent_connections.clone();
         next.save(&paths::config_path())
             .map_err(|error| error.to_string())?;
         let previous_terminal_opacity = self.term_settings.background_opacity;
@@ -725,14 +732,58 @@ impl Workspace {
     /// Do not call this from inside a `PropertiesPanel` update: it refreshes that
     /// pane, and updating an entity that is already on the stack panics. The pane
     /// reloads itself after its own edits and defers this call to a later effect.
-    pub fn refresh_tree(&self, cx: &mut Context<Self>) {
+    pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let valid_ids: Option<std::collections::HashSet<String>> = {
+            let guard = vault_service::lock_state(&self.vault);
+            guard
+                .as_ref()
+                .map(|vault| vault.data.connections.keys().cloned().collect())
+        };
+        let mut recents_changed = false;
+        if let Some(valid_ids) = valid_ids {
+            let previous = self.config.recent_connections.clone();
+            config::prune_recent_connections(&mut self.config.recent_connections, |id| {
+                valid_ids.contains(id)
+            });
+            recents_changed = previous != self.config.recent_connections;
+        }
+        if recents_changed {
+            self.save_config();
+        }
         if let Some(tree) = &self.tree {
-            tree.update(cx, |tree, cx| tree.rebuild(cx));
+            let recents = self.config.recent_connections.clone();
+            tree.update(cx, |tree, cx| tree.set_recent_connections(recents, cx));
         }
         // The pane mirrors vault values, so an edit or rename made elsewhere
         // shows up here without reopening the selection.
         if let Some(properties) = &self.properties {
             properties.update(cx, |properties, cx| properties.refresh(cx));
+        }
+    }
+
+    pub fn clear_recent_connections(&mut self, cx: &mut Context<Self>) {
+        if self.config.recent_connections.is_empty() {
+            return;
+        }
+        config::clear_recent_connections(&mut self.config.recent_connections);
+        self.palette_recent_ids.clear();
+        self.palette_connection_ids.clear();
+        self.save_config();
+        if let Some(tree) = &self.tree {
+            tree.update(cx, |tree, cx| tree.set_recent_connections(Vec::new(), cx));
+        }
+    }
+
+    fn record_connection_open(&mut self, id: &str, cx: &mut Context<Self>) {
+        let opened_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or_default();
+        config::record_recent_connection(&mut self.config.recent_connections, id, opened_at);
+        self.save_config();
+        if let Some(tree) = &self.tree {
+            let recents = self.config.recent_connections.clone();
+            tree.update(cx, |tree, cx| tree.set_recent_connections(recents, cx));
         }
     }
 
@@ -885,7 +936,61 @@ impl Workspace {
             return;
         }
         let restore_focus = window.focused(cx);
-        self.command_palette = Some(CommandPalette::open(window, cx, restore_focus));
+        let (recent_items, saved_tags): (Vec<(String, PaletteRecentItem)>, Vec<String>) = {
+            let guard = vault_service::lock_state(&self.vault);
+            match guard.as_ref() {
+                Some(vault) => {
+                    let recent_items = self
+                        .config
+                        .recent_connections
+                        .iter()
+                        .filter_map(|recent| {
+                            let connection = vault.data.connections.get(&recent.id)?;
+                            let tags = connection
+                                .tags
+                                .iter()
+                                .map(|tag| format!("#{tag}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            Some((
+                                recent.id.clone(),
+                                PaletteRecentItem {
+                                    label: connection.name.clone(),
+                                    keywords: vec![
+                                        format!(
+                                            "{}@{}:{}",
+                                            connection.user, connection.host, connection.port
+                                        ),
+                                        tags,
+                                    ],
+                                },
+                            ))
+                        })
+                        .collect();
+                    let mut tags = std::collections::BTreeMap::new();
+                    for connection in vault.data.connections.values() {
+                        for tag in &connection.tags {
+                            let clean = tag.trim().trim_start_matches('#');
+                            if !clean.is_empty() {
+                                tags.entry(clean.to_lowercase())
+                                    .or_insert_with(|| clean.to_string());
+                            }
+                        }
+                    }
+                    (recent_items, tags.into_values().collect())
+                }
+                None => (Vec::new(), Vec::new()),
+            }
+        };
+        self.palette_recent_ids = recent_items.iter().map(|(id, _)| id.clone()).collect();
+        self.palette_connection_ids.clear();
+        self.command_palette = Some(CommandPalette::open(
+            window,
+            cx,
+            restore_focus,
+            recent_items.into_iter().map(|(_, item)| item).collect(),
+            saved_tags,
+        ));
         cx.notify();
     }
 
@@ -933,6 +1038,17 @@ impl Workspace {
             PaletteCommand::NewFolder => self.create_folder(window, cx),
             PaletteCommand::Settings => self.open_settings(window, cx),
             PaletteCommand::Tunnels => self.open_tunnels(window, cx),
+            PaletteCommand::ClearRecents => self.clear_recent_connections(cx),
+            PaletteCommand::OpenRecent(index) => {
+                if let Some(id) = self.palette_recent_ids.get(index).cloned() {
+                    self.open_terminal(OpenRequest::Connection(id), window, cx);
+                }
+            }
+            PaletteCommand::OpenConnection(index) => {
+                if let Some(id) = self.palette_connection_ids.get(index).cloned() {
+                    self.open_terminal(OpenRequest::Connection(id), window, cx);
+                }
+            }
         }
     }
 
@@ -1070,7 +1186,7 @@ impl Workspace {
         self.sync_tree_selection(cx);
     }
 
-    pub fn console_refresh(&self, cx: &mut Context<Self>) {
+    pub fn console_refresh(&mut self, cx: &mut Context<Self>) {
         if let Some(console) = &self.console {
             console.update(cx, |_, cx| cx.notify());
         }
@@ -1088,6 +1204,7 @@ impl Workspace {
                 workspace.clone(),
                 self.rt.clone(),
                 self.config.workspace_panels.expanded_folders.clone(),
+                self.config.recent_connections.clone(),
             )
         });
         let properties = cx.new(|cx| {
@@ -1255,9 +1372,8 @@ impl Workspace {
                             .width(width)
                             .footer(
                                 gpui_kit::component::dialog::DialogFooter::new().child(
-                                    gpui_kit::component::dialog::DialogClose::new().trigger(
-                                        |button| button.label(i18n::tr("tree.cancel")),
-                                    ),
+                                    gpui_kit::component::dialog::DialogClose::new()
+                                        .trigger(|button| button.label(i18n::tr("tree.cancel"))),
                                 ),
                             )
                             .child(body)
@@ -1296,7 +1412,15 @@ impl Workspace {
         let Some(dock) = self.dock.clone() else {
             return;
         };
-        let (name, local, protected, allow_remote_clipboard, connection_id, highlight_sets, jump_names): (
+        let (
+            name,
+            local,
+            protected,
+            allow_remote_clipboard,
+            connection_id,
+            highlight_sets,
+            jump_names,
+        ): (
             SharedString,
             bool,
             bool,
@@ -1359,6 +1483,17 @@ impl Workspace {
                 Vec::new(),
             ),
         };
+        if let OpenRequest::Connection(id) = &request {
+            let exists = {
+                let guard = vault_service::lock_state(&self.vault);
+                guard
+                    .as_ref()
+                    .is_some_and(|vault| store::find(vault, id).is_some())
+            };
+            if exists {
+                self.record_connection_open(id, cx);
+            }
+        }
         let identity_color = connection_id
             .as_deref()
             .and_then(|id| {
@@ -1477,7 +1612,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_sftp(connection_id.clone(), window, cx);
-        if let Some(panel) = self.sftp_panels.iter().rev()
+        if let Some(panel) = self
+            .sftp_panels
+            .iter()
+            .rev()
             .filter_map(WeakEntity::upgrade)
             .find(|panel| panel.read(cx).connection_id() == connection_id.as_str())
         {
@@ -1529,6 +1667,9 @@ impl Workspace {
                 None => ("SSH".to_string(), None, None),
             }
         };
+        if prepared.is_some() {
+            self.record_connection_open(&connection_id, cx);
+        }
         let workspace = cx.entity().downgrade();
         let panel = cx.new(|cx| {
             SftpPanel::new(
@@ -2365,8 +2506,7 @@ impl Render for Workspace {
                             .gap_2()
                             .px_3()
                             .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size(px(theme::ICON_TOOLBAR)),
+                                Icon::new(IconName::SquareTerminal).size(px(theme::ICON_TOOLBAR)),
                             )
                             .child(
                                 div()
@@ -2535,12 +2675,14 @@ impl Render for Workspace {
                     .px_0()
                     .selected(tree_visible)
                     .tooltip(i18n::tr("tree.connections"))
-                    .child(Icon::new(if tree_visible {
-                        IconName::PanelLeftClose
-                    } else {
-                        IconName::PanelLeftOpen
-                    })
-                    .size(px(theme::ICON_TOOLBAR)))
+                    .child(
+                        Icon::new(if tree_visible {
+                            IconName::PanelLeftClose
+                        } else {
+                            IconName::PanelLeftOpen
+                        })
+                        .size(px(theme::ICON_TOOLBAR)),
+                    )
                     .on_click(move |_, _, cx| {
                         let _ = toggle_workspace.update(cx, |ws, cx| ws.toggle_tree(cx));
                     }),
@@ -2552,12 +2694,14 @@ impl Render for Workspace {
                     .px_0()
                     .selected(properties_visible)
                     .tooltip(i18n::tr("workspace.properties"))
-                    .child(Icon::new(if properties_visible {
-                        IconName::PanelRightOpen
-                    } else {
-                        IconName::PanelRight
-                    })
-                    .size(px(theme::ICON_TOOLBAR)))
+                    .child(
+                        Icon::new(if properties_visible {
+                            IconName::PanelRightOpen
+                        } else {
+                            IconName::PanelRight
+                        })
+                        .size(px(theme::ICON_TOOLBAR)),
+                    )
                     .on_click(move |_, _, cx| {
                         let _ = properties_workspace.update(cx, |ws, cx| ws.toggle_properties(cx));
                     }),
@@ -2643,12 +2787,14 @@ impl Render for Workspace {
                     .px_0()
                     .selected(console_visible)
                     .tooltip(i18n::tr("settings.keyboard.console"))
-                    .child(Icon::new(if console_visible {
-                        IconName::PanelBottomOpen
-                    } else {
-                        IconName::PanelBottom
-                    })
-                    .size(px(theme::ICON_TOOLBAR)))
+                    .child(
+                        Icon::new(if console_visible {
+                            IconName::PanelBottomOpen
+                        } else {
+                            IconName::PanelBottom
+                        })
+                        .size(px(theme::ICON_TOOLBAR)),
+                    )
                     .on_click(move |_, window, cx| {
                         let _ =
                             console_workspace.update(cx, |ws, cx| ws.toggle_console(window, cx));
@@ -2724,8 +2870,50 @@ impl Render for Workspace {
         let palette = self.command_palette.as_ref().map(|palette| {
             let close_workspace = cx.entity().downgrade();
             let confirm_workspace = cx.entity().downgrade();
+            let query_workspace = cx.entity().downgrade();
+            let vault = Arc::clone(&self.vault);
             palette.render(
                 cx,
+                move |query, _, cx| {
+                    let (ids, items) = {
+                        let guard = vault_service::lock_state(&vault);
+                        let mut ids = Vec::new();
+                        let mut items = Vec::new();
+                        if let Some(vault) = guard.as_ref() {
+                            if has_completed_tag_filter(query) {
+                                for connection in
+                                    matching_connections(vault.data.connections.values(), query)
+                                {
+                                    ids.push(connection.id.clone());
+                                    let tags = connection
+                                        .tags
+                                        .iter()
+                                        .map(|tag| format!("#{tag}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    items.push(PaletteConnection {
+                                        label: connection.name.clone(),
+                                        keywords: vec![
+                                            format!(
+                                                "{}@{}:{}",
+                                                connection.user, connection.host, connection.port
+                                            ),
+                                            tags,
+                                        ],
+                                    });
+                                }
+                            }
+                        }
+                        (ids, items)
+                    };
+                    let _ = query_workspace.update(cx, |workspace, cx| {
+                        workspace.palette_connection_ids = ids;
+                        if let Some(palette) = workspace.command_palette.as_mut() {
+                            palette.set_query_results(query.to_string(), items);
+                        }
+                        cx.notify();
+                    });
+                },
                 move |command, window, cx| {
                     // Confirmation already runs after the palette state update;
                     // defer one more effect so closing and executing the action
@@ -2772,10 +2960,25 @@ impl Render for Workspace {
     }
 }
 
+fn has_completed_tag_filter(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|token| token.starts_with('#') && token.len() > 1)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LockPlan, preset_groups, shows_local_close, terminal_app_settings};
+    use super::{
+        LockPlan, has_completed_tag_filter, preset_groups, shows_local_close, terminal_app_settings,
+    };
     use sshterm_core::config::{AppBehaviorSettings, Config, WindowBackdrop};
+
+    #[test]
+    fn palette_queries_keep_completed_tags_when_a_trailing_hash_is_active() {
+        assert!(!has_completed_tag_filter("#"));
+        assert!(has_completed_tag_filter("#prod #"));
+        assert!(has_completed_tag_filter("#prod #db #"));
+    }
 
     #[test]
     fn terminal_opacity_tracks_persisted_value_across_settings_reapplication() {
