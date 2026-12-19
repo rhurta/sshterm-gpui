@@ -36,6 +36,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::appearance;
+use crate::command_palette::{CommandPalette, PaletteCommand};
 use crate::connection_dialog;
 use crate::connection_tree::{ConnectionTree, open_request};
 use crate::console::{ConsolePanel, ConsoleSession};
@@ -55,6 +56,7 @@ gpui_kit::actions!(
     sshterm,
     [
         ToggleConsole,
+        ToggleCommandPalette,
         LayoutSingle,
         LayoutColumns,
         LayoutRows,
@@ -169,6 +171,7 @@ pub struct Workspace {
     properties: Option<Entity<PropertiesPanel>>,
     dock: Option<Entity<DockArea>>,
     console: Option<Entity<ConsolePanel>>,
+    command_palette: Option<CommandPalette>,
     panels: Vec<WeakEntity<TerminalPanel>>,
     sftp_panels: Vec<WeakEntity<SftpPanel>>,
     empty_panel: Option<Entity<EmptyPanel>>,
@@ -367,6 +370,7 @@ impl Workspace {
             properties: None,
             dock: None,
             console: None,
+            command_palette: None,
             panels: Vec::new(),
             sftp_panels: Vec::new(),
             empty_panel: None,
@@ -380,6 +384,7 @@ impl Workspace {
         };
         cx.bind_keys([
             KeyBinding::new("ctrl-alt-k", ToggleConsole, None),
+            KeyBinding::new("ctrl-alt-p", ToggleCommandPalette, None),
             KeyBinding::new("ctrl-alt-l", Lock, None),
         ]);
         // Layout presets and pane navigation must not swallow AltGr characters:
@@ -516,6 +521,7 @@ impl Workspace {
         if self.lock_screen.is_some() || self.locking {
             return;
         }
+        self.close_command_palette(window, cx);
         let plan = LockPlan::from_behavior(self.config.app_behavior);
         let vault = Arc::clone(&self.vault);
         let scripts = Arc::clone(&self.scripts);
@@ -867,6 +873,87 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Ctrl+Alt+P toggles the keyboard-first command palette.
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locking || self.lock_screen.is_some() {
+            return;
+        }
+        if self.command_palette.is_some() {
+            self.close_command_palette(window, cx);
+            return;
+        }
+        let restore_focus = window.focused(cx);
+        self.command_palette = Some(CommandPalette::open(window, cx, restore_focus));
+        cx.notify();
+    }
+
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.command_palette.take() else {
+            return;
+        };
+        match palette.focus_to_restore() {
+            Some(handle) => {
+                window.focus(&handle, cx);
+                // The captured element can disappear while the palette is
+                // open (a closed tab, for example): keep keyboard focus in the
+                // workspace instead of leaving it nowhere.
+                if !handle.contains_focused(window, cx) {
+                    self.focus_handle.focus(window, cx);
+                }
+            }
+            None => self.focus_handle.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Execute a palette command after the palette has been dismissed on a
+    /// deferred update, so no command observes a half-updated palette.
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::ToggleConsole => self.toggle_console(window, cx),
+            PaletteCommand::Lock => self.lock(window, cx),
+            PaletteCommand::FindInTerminal => self.find_in_active_terminal(window, cx),
+            PaletteCommand::LayoutSingle => self.apply_layout(1, window, cx),
+            PaletteCommand::LayoutColumns => self.apply_layout(2, window, cx),
+            PaletteCommand::LayoutRows => self.apply_layout(3, window, cx),
+            PaletteCommand::LayoutGrid => self.apply_layout(4, window, cx),
+            PaletteCommand::SplitRight => self.split_active(Placement::Right, window, cx),
+            PaletteCommand::SplitDown => self.split_active(Placement::Bottom, window, cx),
+            PaletteCommand::ToggleTree => self.toggle_tree(cx),
+            PaletteCommand::ToggleProperties => self.toggle_properties(cx),
+            PaletteCommand::FocusTree => self.focus_tree(window, cx),
+            PaletteCommand::NewConnection => self.open_connection_dialog(window, cx),
+            PaletteCommand::NewFolder => self.create_folder(window, cx),
+            PaletteCommand::Settings => self.open_settings(window, cx),
+            PaletteCommand::Tunnels => self.open_tunnels(window, cx),
+        }
+    }
+
+    fn open_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        settings_dialog::open(
+            window,
+            cx,
+            workspace,
+            self.config.clone(),
+            self.active_backdrop(),
+        );
+    }
+
+    fn open_tunnels(&self, window: &mut Window, cx: &mut Context<Self>) {
+        tunnel_manager::open(
+            window,
+            cx,
+            Arc::clone(&self.vault),
+            Arc::clone(&self.tunnels),
+        );
     }
 
     fn persist_console_height(&mut self, height: u16, cx: &mut Context<Self>) {
@@ -2217,8 +2304,8 @@ impl Render for Workspace {
                 )
             })
             .count();
-        let tunnel_vault = Arc::clone(&self.vault);
-        let tunnel_manager = Arc::clone(&self.tunnels);
+        let tunnel_workspace = cx.entity().downgrade();
+        let palette_workspace = cx.entity().downgrade();
         let settings_workspace = cx.entity().downgrade();
         let find_workspace = cx.entity().downgrade();
         // Glyph is a child, so the kit treats this as a normal button and pads it by size*0.2;
@@ -2229,27 +2316,19 @@ impl Render for Workspace {
             .px_0()
             .tooltip(i18n::tr("settings.title"))
             .child(Icon::new(IconName::Settings).size(px(theme::ICON_TOOLBAR)))
-            .on_click(move |_, window, cx| {
-                let workspace = settings_workspace.upgrade();
-                let settings = workspace.map(|workspace| {
-                    let workspace = workspace.read(cx);
-                    (workspace.config.clone(), workspace.active_backdrop())
+            .on_click(move |_, _window, cx| {
+                let _ = settings_workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.open_settings(window, cx);
                 });
-                if let Some((config, active_backdrop)) = settings {
-                    settings_dialog::open(
-                        window,
-                        cx,
-                        settings_workspace.clone(),
-                        config,
-                        active_backdrop,
-                    );
-                }
             });
         let root = v_flex()
             .id("workspace-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &ToggleConsole, window, cx| {
                 this.toggle_console(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Lock, window, cx| {
                 this.lock(window, cx);
@@ -2311,6 +2390,24 @@ impl Render for Workspace {
                             .gap_1()
                             .px_2()
                             .when(!self.locking && self.lock_screen.is_none(), |this| {
+                                let workspace = palette_workspace.clone();
+                                this.child(
+                                    Button::new("title-command-palette")
+                                        .ghost()
+                                        .with_size(Size::Medium)
+                                        .icon(IconName::Palette)
+                                        .label(i18n::tr("workspace.command_palette"))
+                                        .tooltip(i18n::tr("workspace.command_palette_tooltip"))
+                                        // Like the lock button, act on the press so the
+                                        // native caption drag region cannot swallow the click.
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = workspace.update(cx, |workspace, cx| {
+                                                workspace.toggle_command_palette(window, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(!self.locking && self.lock_screen.is_none(), |this| {
                                 this.child(
                                     Button::new("title-find")
                                         .ghost()
@@ -2326,8 +2423,7 @@ impl Render for Workspace {
                                 )
                             })
                             .when(!self.locking && self.lock_screen.is_none(), |this| {
-                                let vault = Arc::clone(&tunnel_vault);
-                                let manager = Arc::clone(&tunnel_manager);
+                                let workspace = tunnel_workspace.clone();
                                 let label = if running_tunnels > 0 {
                                     i18n::tr_with(
                                         "workspace.tunnels_count",
@@ -2347,13 +2443,11 @@ impl Render for Workspace {
                                         // The title bar is a native drag region on Windows:
                                         // on_click can be swallowed by the caption move loop,
                                         // so act on the press like the theme dropdown does.
-                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                            tunnel_manager::open(
-                                                window,
-                                                cx,
-                                                vault.clone(),
-                                                manager.clone(),
-                                            );
+                                        .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                                            let _ =
+                                                workspace.update_in(cx, |workspace, window, cx| {
+                                                    workspace.open_tunnels(window, cx);
+                                                });
                                         }),
                                 )
                             })
@@ -2627,7 +2721,35 @@ impl Render for Workspace {
         }
         row = row.child(resizable_panel().child(right));
 
-        root.child(
+        let palette = self.command_palette.as_ref().map(|palette| {
+            let close_workspace = cx.entity().downgrade();
+            let confirm_workspace = cx.entity().downgrade();
+            palette.render(
+                cx,
+                move |command, window, cx| {
+                    // Confirmation already runs after the palette state update;
+                    // defer one more effect so closing and executing the action
+                    // never interleave with the palette's own update.
+                    let workspace = confirm_workspace.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            workspace.close_command_palette(window, cx);
+                            workspace.run_palette_command(command, window, cx);
+                        });
+                    });
+                },
+                move |window, cx| {
+                    // The palette is emitting from inside a window update, so
+                    // update the workspace directly instead of resolving a
+                    // window for it (which fails while that window is borrowed).
+                    let _ = close_workspace.update(cx, |workspace, cx| {
+                        workspace.close_command_palette(window, cx);
+                    });
+                },
+            )
+        });
+
+        let root = root.child(
             h_flex()
                 .flex_1()
                 .items_stretch()
@@ -2641,7 +2763,12 @@ impl Render for Workspace {
                         .child(row)
                         .child(layout_bounds_canvas("workspace-row")),
                 ),
-        )
+        );
+
+        match palette {
+            Some(palette) => root.child(palette),
+            None => root,
+        }
     }
 }
 

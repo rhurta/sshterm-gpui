@@ -12,8 +12,21 @@ The GPUI application and its shared Rust crates cover:
 - SFTP browsing and transfers, plus local PowerShell and WSL sessions.
 - Multi-pane workspace, draggable tabs, terminal rendering and session logs.
 - Command console, multi-session broadcast, scripts and syntax highlighting.
+- Keyboard-first command palette (Ctrl+Alt+P) over one workspace action registry.
 - Themes, localization, settings, lock behavior, tray integration and window-state
   persistence.
+
+## Daily productivity milestones
+
+The daily-productivity work lands in approval-gated milestones, one at a time.
+
+- **PD1 — Command palette and action registry (implemented).** Ctrl+Alt+P opens a
+  keyboard-first palette over the workspace's existing actions. Query focus,
+  Up/Down selection, Enter execution, Escape dismissal and focus restoration are
+  covered in [docs/productivity-pd1.md](docs/productivity-pd1.md).
+- PD2–PD6 — connection metadata/recent history, selective broadcast, workspaces,
+  script runner and post-login expectations. Not started; each needs its own
+  approval.
 
 ## Development and validation
 

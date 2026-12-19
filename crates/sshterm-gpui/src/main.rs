@@ -12,6 +12,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod app_icon;
 mod appearance;
 mod assets;
+mod command_palette;
 mod connection_dialog;
 mod connection_tree;
 mod console;
