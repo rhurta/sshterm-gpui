@@ -41,7 +41,7 @@ use crate::command_palette::{
 };
 use crate::connection_dialog;
 use crate::connection_tree::{ConnectionTree, open_request};
-use crate::console::{ConsolePanel, ConsoleSession};
+use crate::console::{ConsolePanel, ConsoleSession, DestinationCatalog};
 use crate::i18n;
 use crate::lock_screen::{LockScreen, LockScreenEvent};
 use crate::pane_nav;
@@ -759,6 +759,9 @@ impl Workspace {
         if let Some(properties) = &self.properties {
             properties.update(cx, |properties, cx| properties.refresh(cx));
         }
+        if let Some(console) = &self.console {
+            console.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub fn clear_recent_connections(&mut self, cx: &mut Context<Self>) {
@@ -1086,11 +1089,37 @@ impl Workspace {
     /// Snapshot of the open terminals for the console. Sessions that never
     /// opened have no id and cannot receive input, so they are omitted.
     pub fn console_sessions(&self, cx: &App) -> Vec<ConsoleSession> {
-        self.panels
+        let mut sessions: Vec<ConsoleSession> = self
+            .panels
             .iter()
             .filter_map(WeakEntity::upgrade)
             .filter_map(|panel| panel.read(cx).console_snapshot())
-            .collect()
+            .collect();
+        let guard = vault_service::lock_state(&self.vault);
+        let Some(vault) = guard.as_ref() else {
+            return sessions;
+        };
+        let paths = store::tree::paths(&vault.data.tree);
+        for session in &mut sessions {
+            let Some(connection_id) = session.connection_id.as_deref() else {
+                continue;
+            };
+            if let Some(connection) = vault.data.connections.get(connection_id) {
+                session.tags = connection.tags.clone();
+                session.folder_path = paths.get(connection_id).cloned().unwrap_or_default();
+                session.protected = connection.protected;
+            }
+        }
+        sessions
+    }
+
+    /// Saved tags and tree folders currently available as console destinations.
+    pub fn console_catalog(&self) -> DestinationCatalog {
+        let guard = vault_service::lock_state(&self.vault);
+        guard
+            .as_ref()
+            .map(|vault| DestinationCatalog::from_vault_data(&vault.data))
+            .unwrap_or_default()
     }
 
     pub fn active_session_id(&self, cx: &App) -> Option<String> {
@@ -2457,10 +2486,20 @@ impl Render for Workspace {
             .px_0()
             .tooltip(i18n::tr("settings.title"))
             .child(Icon::new(IconName::Settings).size(px(theme::ICON_TOOLBAR)))
-            .on_click(move |_, _window, cx| {
-                let _ = settings_workspace.update_in(cx, |workspace, window, cx| {
-                    workspace.open_settings(window, cx);
+            .on_click(move |_, window, cx| {
+                let settings = settings_workspace.upgrade().map(|workspace| {
+                    let workspace = workspace.read(cx);
+                    (workspace.config.clone(), workspace.active_backdrop())
                 });
+                if let Some((config, active_backdrop)) = settings {
+                    settings_dialog::open(
+                        window,
+                        cx,
+                        settings_workspace.clone(),
+                        config,
+                        active_backdrop,
+                    );
+                }
             });
         let root = v_flex()
             .id("workspace-root")

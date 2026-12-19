@@ -203,6 +203,9 @@ impl TerminalPanel {
             connected: !self.exited,
             protected: self.protected,
             local: self.local,
+            connection_id: self.connection_id.clone(),
+            tags: Vec::new(),
+            folder_path: Vec::new(),
         })
     }
 

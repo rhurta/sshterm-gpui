@@ -11,7 +11,8 @@ The GPUI application and its shared Rust crates cover:
 - SSH sessions, jump hosts, local/reverse/SOCKS forwarding and tunnel management.
 - SFTP browsing and transfers, plus local PowerShell and WSL sessions.
 - Multi-pane workspace, draggable tabs, terminal rendering and session logs.
-- Command console, multi-session broadcast, scripts and syntax highlighting.
+- Command console with Active, Selected and All broadcast modes, protected-session
+  filtering, optional multi-target confirmation, scripts and syntax highlighting.
 - Keyboard-first command palette (Ctrl+Alt+P) over one workspace action registry.
 - Themes, localization, settings, lock behavior, tray integration and window-state
   persistence.
@@ -28,8 +29,13 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   tags and notes, tag-aware tree search, config-backed recent connections in the
   tree and command palette, and a clear-recents action are documented in
   [docs/productivity-pd2.md](docs/productivity-pd2.md).
-- PD3–PD6 — selective broadcast, workspaces, script runner and post-login
-  expectations. Not started; each needs its own approval.
+- **PD3 — Selective broadcast (in progress).** Existing Active, Selected and All
+  modes, protected-session filtering and confirmation are in place. Folder, tag
+  and workspace destinations resolved at send time, with the full safety and
+  localization coverage, remain PD3 work. See
+  [docs/productivity-pd3.md](docs/productivity-pd3.md).
+- PD4–PD6 — workspaces, script runner and post-login expectations. Not started;
+  each needs its own approval.
 
 ## Development and validation
 

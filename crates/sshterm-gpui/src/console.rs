@@ -7,7 +7,7 @@
 //! from selected/all broadcasts unless the user opts in. Sends are
 //! sequential in target order so the output stays in the same order.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,6 +24,7 @@ use gpui_kit::{
 use sshterm_core::script_store::{self, ScriptsState};
 use sshterm_core::session::SessionManager;
 use sshterm_core::vault::scripts::{FavoriteScript, ScriptDetail};
+use sshterm_core::vault::{TreeNode, VaultData};
 
 use crate::i18n;
 use crate::scripts_dialog;
@@ -42,6 +43,8 @@ pub enum TargetMode {
     Active,
     Selected,
     All,
+    Tag,
+    Folder,
 }
 
 impl TargetMode {
@@ -50,6 +53,61 @@ impl TargetMode {
             TargetMode::Active => i18n::tr("console.mode.active"),
             TargetMode::Selected => i18n::tr("console.mode.selected"),
             TargetMode::All => i18n::tr("console.mode.all"),
+            TargetMode::Tag => i18n::tr("console.mode.tag"),
+            TargetMode::Folder => i18n::tr("console.mode.folder"),
+        }
+    }
+}
+
+/// The saved tag or tree folder selected for a dynamic destination mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetDestination {
+    pub tag: Option<String>,
+    pub folder: Option<Vec<String>>,
+}
+
+/// Current vault metadata offered as selectable broadcast destinations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DestinationCatalog {
+    pub tags: Vec<String>,
+    pub folders: Vec<Vec<String>>,
+}
+
+impl DestinationCatalog {
+    pub fn from_vault_data(data: &VaultData) -> Self {
+        let mut tags_by_lower: BTreeMap<String, String> = BTreeMap::new();
+        for connection in data.connections.values() {
+            for tag in &connection.tags {
+                let clean = tag.trim().trim_start_matches('#').trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                tags_by_lower
+                    .entry(clean.to_lowercase())
+                    .or_insert_with(|| clean.to_string());
+            }
+        }
+
+        fn collect_folders(
+            nodes: &[TreeNode],
+            prefix: &mut Vec<String>,
+            out: &mut BTreeSet<Vec<String>>,
+        ) {
+            for node in nodes {
+                if let TreeNode::Folder { name, children, .. } = node {
+                    prefix.push(name.clone());
+                    out.insert(prefix.clone());
+                    collect_folders(children, prefix, out);
+                    prefix.pop();
+                }
+            }
+        }
+
+        let mut folders = BTreeSet::new();
+        collect_folders(&data.tree, &mut Vec::new(), &mut folders);
+        Self {
+            tags: tags_by_lower.into_values().collect(),
+            folders: folders.into_iter().collect(),
         }
     }
 }
@@ -62,6 +120,31 @@ pub struct ConsoleSession {
     pub connected: bool,
     pub protected: bool,
     pub local: bool,
+    pub connection_id: Option<String>,
+    pub tags: Vec<String>,
+    pub folder_path: Vec<String>,
+}
+
+impl ConsoleSession {
+    fn has_tag(&self, tag: &str) -> bool {
+        let wanted = tag.trim().trim_start_matches('#').to_lowercase();
+        !wanted.is_empty()
+            && self
+                .tags
+                .iter()
+                .any(|existing| existing.trim().trim_start_matches('#').to_lowercase() == wanted)
+    }
+
+    fn is_in_folder(&self, folder: &[String]) -> bool {
+        !folder.is_empty()
+            && self.folder_path.len() >= folder.len()
+            && folder
+                .iter()
+                .zip(&self.folder_path)
+                .all(|(wanted, actual)| {
+                    wanted.trim().to_lowercase() == actual.trim().to_lowercase()
+                })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +177,24 @@ pub fn resolve_targets(
     selected_session_ids: &HashSet<String>,
     include_protected: bool,
 ) -> TargetResolution {
+    resolve_targets_for(
+        sessions,
+        active_session_id,
+        mode,
+        selected_session_ids,
+        include_protected,
+        &TargetDestination::default(),
+    )
+}
+
+pub fn resolve_targets_for(
+    sessions: &[ConsoleSession],
+    active_session_id: Option<&str>,
+    mode: TargetMode,
+    selected_session_ids: &HashSet<String>,
+    include_protected: bool,
+    destination: &TargetDestination,
+) -> TargetResolution {
     let mut seen = HashSet::new();
     let mut unique = Vec::with_capacity(sessions.len());
     for session in sessions {
@@ -115,14 +216,22 @@ pub fn resolve_targets(
         };
     }
 
-    let selected: Vec<ConsoleSession> = if mode == TargetMode::All {
-        connected
-    } else {
-        connected
-            .into_iter()
-            .filter(|s| selected_session_ids.contains(&s.session_id))
-            .collect()
-    };
+    let selected: Vec<ConsoleSession> = connected
+        .into_iter()
+        .filter(|session| match mode {
+            TargetMode::Active => false,
+            TargetMode::Selected => selected_session_ids.contains(&session.session_id),
+            TargetMode::All => true,
+            TargetMode::Tag => destination
+                .tag
+                .as_deref()
+                .is_some_and(|tag| session.has_tag(tag)),
+            TargetMode::Folder => destination
+                .folder
+                .as_deref()
+                .is_some_and(|folder| session.is_in_folder(folder)),
+        })
+        .collect();
     let excluded_protected = if include_protected {
         0
     } else {
@@ -136,6 +245,221 @@ pub fn resolve_targets(
         },
         excluded_protected,
     }
+}
+
+fn trimmed_line_count(text: &str) -> usize {
+    text.trim_end_matches(['\n', '\r']).split('\n').count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmationReason {
+    Dangerous,
+    Multiline,
+    MultiTarget,
+}
+
+/// Confirmation rules shared by the send flow and its deterministic tests.
+/// Dangerous commands always ask first; multi-line sends always confirm;
+/// multi-target broadcasts follow the user's `confirm_multi` preference.
+pub fn confirmation_reason(
+    text: &str,
+    target_count: usize,
+    confirm_multi: bool,
+) -> Option<ConfirmationReason> {
+    if is_dangerous_command(text) {
+        return Some(ConfirmationReason::Dangerous);
+    }
+    if trimmed_line_count(text) > 1 {
+        return Some(ConfirmationReason::Multiline);
+    }
+    if target_count > 1 && confirm_multi {
+        return Some(ConfirmationReason::MultiTarget);
+    }
+    None
+}
+
+/// Best-effort deterministic detection of destructive shell commands. It
+/// tokenizes unquoted shell segments, skips wrappers such as `sudo`, and
+/// checks common POSIX, PowerShell and cmd hazards.
+pub fn is_dangerous_command(command: &str) -> bool {
+    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(":(){:|:&};:") {
+        return true;
+    }
+    command
+        .lines()
+        .flat_map(shell_segments)
+        .any(|tokens| segment_is_dangerous(&tokens))
+}
+
+fn shell_segments(line: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' if current.is_empty() => break,
+            ';' | '|' | '&' => {
+                flush_token(&mut tokens, &mut current);
+                if !tokens.is_empty() {
+                    segments.push(std::mem::take(&mut tokens));
+                }
+            }
+            c if c.is_whitespace() => flush_token(&mut tokens, &mut current),
+            c => current.push(c),
+        }
+    }
+    flush_token(&mut tokens, &mut current);
+    if !tokens.is_empty() {
+        segments.push(tokens);
+    }
+    segments
+}
+
+fn flush_token(tokens: &mut Vec<String>, current: &mut String) {
+    if !current.is_empty() {
+        tokens.push(current.to_lowercase());
+        current.clear();
+    }
+}
+
+fn command_name(token: &str) -> &str {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+fn skip_wrapper_flags(tokens: &[String], mut idx: usize, value_flags: &[&str]) -> usize {
+    while let Some(token) = tokens.get(idx) {
+        if !token.starts_with('-') {
+            break;
+        }
+        let takes_value = value_flags.contains(&token.as_str());
+        idx += 1;
+        if takes_value && tokens.get(idx).is_some_and(|next| !next.starts_with('-')) {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+fn segment_is_dangerous(tokens: &[String]) -> bool {
+    let mut idx = 0;
+    loop {
+        let Some(token) = tokens.get(idx) else {
+            return false;
+        };
+        if token.contains('=') && !token.starts_with('-') && !token.starts_with('/') {
+            idx += 1;
+            continue;
+        }
+        match command_name(token) {
+            "sudo" | "doas" => {
+                idx = skip_wrapper_flags(
+                    tokens,
+                    idx + 1,
+                    &["-u", "-g", "-h", "-p", "-c", "-r", "-t", "-d"],
+                );
+            }
+            "env" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-u", "-c", "-s"]);
+                while tokens
+                    .get(idx)
+                    .is_some_and(|next| next.contains('=') && !next.starts_with('-'))
+                {
+                    idx += 1;
+                }
+            }
+            "command" | "nohup" | "time" | "builtin" | "exec" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-a"]);
+            }
+            _ => break,
+        }
+    }
+
+    let Some(command) = tokens.get(idx).map(|token| command_name(token)) else {
+        return false;
+    };
+    let args = &tokens[idx + 1..];
+
+    let has_short_flag = |chars: &[char]| {
+        args.iter().any(|arg| {
+            arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|c| chars.contains(&c))
+        })
+    };
+    let has_flag = |names: &[&str]| args.iter().any(|arg| names.contains(&arg.as_str()));
+    let has_recursive = || has_flag(&["--recursive", "/s"]) || has_short_flag(&['r']);
+
+    if command == "mkfs" || command.starts_with("mkfs.") {
+        return true;
+    }
+
+    match command {
+        "rm" | "remove-item" | "ri" => {
+            let recursive_or_force = has_flag(&["--recursive", "--force", "--no-preserve-root"])
+                || has_short_flag(&['r', 'f']);
+            let root_target = args.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "/" | "/*"
+                        | "~"
+                        | "~/*"
+                        | "$home"
+                        | "${home}"
+                        | "*"
+                        | "c:\\"
+                        | "c:/"
+                        | "c:\\*"
+                        | "c:/*"
+                )
+            });
+            recursive_or_force || root_target
+        }
+        "rmdir" | "rd" => has_recursive(),
+        "del" | "erase" => true,
+        "dd" | "fdisk" | "sfdisk" | "parted" | "wipefs" | "shred" | "format" | "format-volume"
+        | "diskpart" | "clear-disk" | "initialize-disk" | "shutdown" | "reboot" | "poweroff"
+        | "halt" | "stop-computer" | "restart-computer" => true,
+        "systemctl" => args.first().is_some_and(|action| {
+            matches!(
+                action.as_str(),
+                "poweroff" | "reboot" | "halt" | "kexec" | "rescue" | "emergency"
+            )
+        }),
+        "init" => args
+            .first()
+            .is_some_and(|runlevel| matches!(runlevel.as_str(), "0" | "6")),
+        "kill" => args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-9" | "-kill" | "-sigkill" | "kill")),
+        "killall" | "pkill" => true,
+        "chmod" | "chown" | "chgrp" => has_recursive(),
+        "git" => {
+            let subcommand = args.first().map(String::as_str);
+            (subcommand == Some("reset") && has_flag(&["--hard"]))
+                || (subcommand == Some("clean") && has_short_flag(&['f']))
+        }
+        _ => false,
+    }
+}
+
+fn folder_eq(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.trim().to_lowercase() == b.trim().to_lowercase())
 }
 
 /// Local shells need carriage returns; SSH transports pass text through as is.
@@ -161,6 +485,7 @@ pub fn remote_payload(text: &str) -> String {
 struct PendingSend {
     text: String,
     targets: Vec<ConsoleSession>,
+    dangerous: bool,
 }
 
 /// The line the caret sits on, without its line break. `cursor` is a byte
@@ -195,6 +520,7 @@ pub struct ConsolePanel {
     rt: tokio::runtime::Handle,
     editor: Entity<TextareaState>,
     mode: TargetMode,
+    destination: TargetDestination,
     selected: HashSet<String>,
     include_protected: bool,
     confirm_multi: bool,
@@ -247,6 +573,7 @@ impl ConsolePanel {
             rt,
             editor: editor.clone(),
             mode: TargetMode::default(),
+            destination: TargetDestination::default(),
             selected: HashSet::new(),
             include_protected: false,
             confirm_multi,
@@ -289,6 +616,39 @@ impl ConsolePanel {
 
     fn refresh_layout(&self, cx: &mut Context<Self>) {
         let _ = self.workspace.update(cx, |_, cx| cx.notify());
+    }
+
+    fn ensure_destination(&mut self, mode: TargetMode, cx: &App) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let catalog = workspace.read(cx).console_catalog();
+        match mode {
+            TargetMode::Tag => {
+                let exists = self.destination.tag.as_deref().is_some_and(|selected| {
+                    let selected = selected.trim().trim_start_matches('#');
+                    catalog
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(selected))
+                });
+                if !exists {
+                    self.destination.tag = catalog.tags.first().cloned();
+                }
+            }
+            TargetMode::Folder => {
+                let exists = self.destination.folder.as_ref().is_some_and(|selected| {
+                    catalog
+                        .folders
+                        .iter()
+                        .any(|folder| folder_eq(folder, selected))
+                });
+                if !exists {
+                    self.destination.folder = catalog.folders.first().cloned();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
@@ -359,12 +719,13 @@ impl ConsolePanel {
         let ws = workspace.read(cx);
         let sessions = ws.console_sessions(cx);
         let active = ws.active_session_id(cx);
-        resolve_targets(
+        resolve_targets_for(
             &sessions,
             active.as_deref(),
             self.mode,
             &self.selected,
             self.include_protected,
+            &self.destination,
         )
     }
 
@@ -376,24 +737,31 @@ impl ConsolePanel {
             cx.notify();
             return;
         }
-        let trimmed = text.trim_end_matches(['\n', '\r']);
-        let lines = trimmed.split('\n').count();
-        let multi_target = resolution.targets.len() > 1;
-        if lines > 1 || (multi_target && self.confirm_multi) {
+        if let Some(reason) =
+            confirmation_reason(&text, resolution.targets.len(), self.confirm_multi)
+        {
             self.status_error = false;
-            self.status = if multi_target {
-                i18n::tr_with(
+            self.status = match reason {
+                ConfirmationReason::Dangerous => {
+                    i18n::tr("console.status.confirm_dangerous").into()
+                }
+                ConfirmationReason::MultiTarget => i18n::tr_with(
                     "console.status.confirm_broadcast",
                     "count",
                     resolution.targets.len(),
                 )
-                .into()
-            } else {
-                i18n::tr_with("console.status.confirm_lines", "count", lines).into()
+                .into(),
+                ConfirmationReason::Multiline => i18n::tr_with(
+                    "console.status.confirm_lines",
+                    "count",
+                    trimmed_line_count(&text),
+                )
+                .into(),
             };
             self.pending = Some(PendingSend {
                 text,
                 targets: resolution.targets,
+                dangerous: reason == ConfirmationReason::Dangerous,
             });
             self.refresh_layout(cx);
             cx.notify();
@@ -583,13 +951,18 @@ impl Render for ConsolePanel {
         let ws = workspace.read(cx);
         let sessions = ws.console_sessions(cx);
         let active = ws.active_session_id(cx);
+        let catalog = match self.mode {
+            TargetMode::Tag | TargetMode::Folder => ws.console_catalog(),
+            _ => DestinationCatalog::default(),
+        };
 
-        let resolution = resolve_targets(
+        let resolution = resolve_targets_for(
             &sessions,
             active.as_deref(),
             self.mode,
             &self.selected,
             self.include_protected,
+            &self.destination,
         );
         let target_ids: HashSet<String> = resolution
             .targets
@@ -613,7 +986,13 @@ impl Render for ConsolePanel {
                     .text_color(theme.muted_foreground)
                     .child(i18n::tr("console.send_to")),
             );
-        for mode in [TargetMode::Active, TargetMode::Selected, TargetMode::All] {
+        for mode in [
+            TargetMode::Active,
+            TargetMode::Selected,
+            TargetMode::All,
+            TargetMode::Tag,
+            TargetMode::Folder,
+        ] {
             header = header.child(
                 Button::new(("console-mode", mode as usize))
                     .xsmall()
@@ -622,6 +1001,7 @@ impl Render for ConsolePanel {
                     .label(mode.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.mode = mode;
+                        this.ensure_destination(mode, cx);
                         cx.notify();
                     })),
             );
@@ -688,79 +1068,197 @@ impl Render for ConsolePanel {
             .overflow_y_scrollbar()
             .border_r_1()
             .border_color(theme.border);
-        if sessions.is_empty() {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(theme::text::CONTROL))
-                    .text_color(theme.muted_foreground)
-                    .child(i18n::tr("console.no_sessions")),
-            );
-        }
-        for (ix, session) in sessions.iter().enumerate() {
-            let checked = target_ids.contains(&session.session_id);
-            let is_active = active.as_deref() == Some(session.session_id.as_str());
-            let mut row = h_flex()
-                .id(("console-target", ix))
-                .items_center()
-                .gap_2()
-                .mx_1()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_size(px(theme::text::CONTROL));
-            if checked {
-                row = row.bg(theme.accent.opacity(0.15));
-            }
-            if is_active {
-                row = row.font_weight(gpui_kit::FontWeight::SEMIBOLD);
-            }
-            if !session.connected {
-                row = row.opacity(0.5);
-            }
-            row = row
-                .child(
-                    Icon::new(if checked {
-                        IconName::Check
-                    } else {
-                        IconName::SquareTerminal
-                    })
-                    .size(px(theme::ICON_ROW))
-                    .text_color(if checked {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_color(if is_active {
-                            theme.accent
-                        } else {
-                            theme.foreground
-                        })
-                        .child(session.name.clone()),
-                );
-            if session.protected {
-                row = row.child(
-                    div()
-                        .text_size(px(theme::text::META))
-                        .text_color(theme.warning)
-                        .child(i18n::tr("console.protected_badge")),
-                );
-            }
-            let sid = session.session_id.clone();
-            list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                this.mode = TargetMode::Selected;
-                if !this.selected.remove(&sid) {
-                    this.selected.insert(sid.clone());
+        let empty_row = |message: String| {
+            div()
+                .px_3()
+                .py_2()
+                .text_size(px(theme::text::CONTROL))
+                .text_color(theme.muted_foreground)
+                .child(message)
+        };
+        match self.mode {
+            TargetMode::Tag => {
+                if catalog.tags.is_empty() {
+                    list = list.child(empty_row(i18n::tr("console.no_tags")));
                 }
-                cx.notify();
-            })));
+                for (ix, tag) in catalog.tags.iter().enumerate() {
+                    let checked = self.destination.tag.as_deref().is_some_and(|selected| {
+                        selected
+                            .trim()
+                            .trim_start_matches('#')
+                            .eq_ignore_ascii_case(tag)
+                    });
+                    let mut row = h_flex()
+                        .id(("console-tag", ix))
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(theme::text::CONTROL));
+                    if checked {
+                        row = row.bg(theme.accent.opacity(0.15));
+                    }
+                    row = row
+                        .child(
+                            Icon::new(if checked {
+                                IconName::Check
+                            } else {
+                                IconName::Asterisk
+                            })
+                            .size(px(theme::ICON_ROW))
+                            .text_color(if checked {
+                                theme.accent
+                            } else {
+                                theme.muted_foreground
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(if checked {
+                                    theme.accent
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(format!("#{tag}")),
+                        );
+                    let tag = tag.clone();
+                    list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                        this.mode = TargetMode::Tag;
+                        this.destination.tag = Some(tag.clone());
+                        cx.notify();
+                    })));
+                }
+            }
+            TargetMode::Folder => {
+                if catalog.folders.is_empty() {
+                    list = list.child(empty_row(i18n::tr("console.no_folders")));
+                }
+                for (ix, folder) in catalog.folders.iter().enumerate() {
+                    let checked = self
+                        .destination
+                        .folder
+                        .as_deref()
+                        .is_some_and(|selected| folder_eq(folder, selected));
+                    let mut row = h_flex()
+                        .id(("console-folder", ix))
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(theme::text::CONTROL));
+                    if checked {
+                        row = row.bg(theme.accent.opacity(0.15));
+                    }
+                    row = row
+                        .child(
+                            Icon::new(if checked {
+                                IconName::Check
+                            } else {
+                                IconName::Folder
+                            })
+                            .size(px(theme::ICON_ROW))
+                            .text_color(if checked {
+                                theme.accent
+                            } else {
+                                theme.muted_foreground
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(if checked {
+                                    theme.accent
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(folder.join(" / ")),
+                        );
+                    let folder = folder.clone();
+                    list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                        this.mode = TargetMode::Folder;
+                        this.destination.folder = Some(folder.clone());
+                        cx.notify();
+                    })));
+                }
+            }
+            TargetMode::Active | TargetMode::Selected | TargetMode::All => {
+                if sessions.is_empty() {
+                    list = list.child(empty_row(i18n::tr("console.no_sessions")));
+                }
+                for (ix, session) in sessions.iter().enumerate() {
+                    let checked = target_ids.contains(&session.session_id);
+                    let is_active = active.as_deref() == Some(session.session_id.as_str());
+                    let mut row = h_flex()
+                        .id(("console-target", ix))
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(theme::text::CONTROL));
+                    if checked {
+                        row = row.bg(theme.accent.opacity(0.15));
+                    }
+                    if is_active {
+                        row = row.font_weight(gpui_kit::FontWeight::SEMIBOLD);
+                    }
+                    if !session.connected {
+                        row = row.opacity(0.5);
+                    }
+                    row = row
+                        .child(
+                            Icon::new(if checked {
+                                IconName::Check
+                            } else {
+                                IconName::SquareTerminal
+                            })
+                            .size(px(theme::ICON_ROW))
+                            .text_color(if checked {
+                                theme.accent
+                            } else {
+                                theme.muted_foreground
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(if is_active {
+                                    theme.accent
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(session.name.clone()),
+                        );
+                    if session.protected {
+                        row = row.child(
+                            div()
+                                .text_size(px(theme::text::META))
+                                .text_color(theme.warning)
+                                .child(i18n::tr("console.protected_badge")),
+                        );
+                    }
+                    let sid = session.session_id.clone();
+                    list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                        this.mode = TargetMode::Selected;
+                        if !this.selected.remove(&sid) {
+                            this.selected.insert(sid.clone());
+                        }
+                        cx.notify();
+                    })));
+                }
+            }
         }
 
         let mut right = v_flex()
@@ -845,11 +1343,7 @@ impl Render for ConsolePanel {
             });
 
         if let Some(pending) = &self.pending {
-            let lines = pending
-                .text
-                .trim_end_matches(['\n', '\r'])
-                .split('\n')
-                .count();
+            let lines = trimmed_line_count(&pending.text);
             let targets = pending.targets.len();
             let message = if targets > 1 {
                 i18n::tr_with("console.confirm.broadcast", "lines", lines)
@@ -863,6 +1357,11 @@ impl Render for ConsolePanel {
                         .map(|t| t.name.as_str())
                         .unwrap_or(&i18n::tr("console.confirm.session")),
                 )
+            };
+            let message = if pending.dangerous {
+                format!("{} {}", i18n::tr("console.confirm.dangerous"), message)
+            } else {
+                message
             };
             right = right.child(
                 h_flex()
@@ -1106,6 +1605,23 @@ mod tests {
             connected,
             protected,
             local: false,
+            connection_id: Some(id.to_string()),
+            tags: Vec::new(),
+            folder_path: Vec::new(),
+        }
+    }
+
+    fn tagged_session(
+        id: &str,
+        connected: bool,
+        protected: bool,
+        tags: &[&str],
+        folder: &[&str],
+    ) -> ConsoleSession {
+        ConsoleSession {
+            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            folder_path: folder.iter().map(|part| (*part).to_string()).collect(),
+            ..session(id, connected, protected)
         }
     }
 
@@ -1201,5 +1717,283 @@ mod tests {
         assert_eq!(line_at("cd /tmp\r\nls", 9), "ls");
         assert_eq!(line_at("", 0), "");
         assert_eq!(line_at("a\n\nb", 2), "");
+    }
+
+    #[test]
+    fn tag_destination_matches_case_insensitively_and_guards_protected() {
+        let sessions = vec![
+            tagged_session("a", true, false, &["Prod"], &[]),
+            tagged_session("b", false, false, &["prod"], &[]),
+            tagged_session("c", true, false, &["production"], &[]),
+            tagged_session("d", true, true, &["#PROD"], &[]),
+        ];
+        let destination = TargetDestination {
+            tag: Some("#prod".into()),
+            folder: None,
+        };
+        let hidden = resolve_targets_for(
+            &sessions,
+            None,
+            TargetMode::Tag,
+            &HashSet::new(),
+            false,
+            &destination,
+        );
+        assert_eq!(ids(&hidden), vec!["a"]);
+        assert_eq!(hidden.excluded_protected, 1);
+
+        let shown = resolve_targets_for(
+            &sessions,
+            None,
+            TargetMode::Tag,
+            &HashSet::new(),
+            true,
+            &destination,
+        );
+        assert_eq!(ids(&shown), vec!["a", "d"]);
+        assert_eq!(shown.excluded_protected, 0);
+
+        let none = resolve_targets_for(
+            &sessions,
+            None,
+            TargetMode::Tag,
+            &HashSet::new(),
+            true,
+            &TargetDestination::default(),
+        );
+        assert!(none.targets.is_empty());
+    }
+
+    #[test]
+    fn folder_destination_includes_nested_connections_and_guards_protected() {
+        let sessions = vec![
+            tagged_session("a", true, false, &[], &["Production", "Database"]),
+            tagged_session("b", true, false, &[], &["Production", "Web"]),
+            tagged_session("c", true, false, &[], &["Production"]),
+            tagged_session("d", true, false, &[], &["Lab", "Production"]),
+            tagged_session("e", true, false, &[], &["production", "Ops"]),
+            tagged_session("f", true, true, &[], &["Production", "Secret"]),
+        ];
+        let destination = TargetDestination {
+            tag: None,
+            folder: Some(vec!["Production".into()]),
+        };
+        let hidden = resolve_targets_for(
+            &sessions,
+            None,
+            TargetMode::Folder,
+            &HashSet::new(),
+            false,
+            &destination,
+        );
+        assert_eq!(ids(&hidden), vec!["a", "b", "c", "e"]);
+        assert_eq!(hidden.excluded_protected, 1);
+
+        let shown = resolve_targets_for(
+            &sessions,
+            None,
+            TargetMode::Folder,
+            &HashSet::new(),
+            true,
+            &destination,
+        );
+        assert_eq!(ids(&shown), vec!["a", "b", "c", "e", "f"]);
+        assert_eq!(shown.excluded_protected, 0);
+    }
+
+    #[test]
+    fn dynamic_destinations_use_the_current_metadata_snapshot() {
+        let before = vec![tagged_session("a", true, false, &["old"], &["Old"])];
+        let old_tag = TargetDestination {
+            tag: Some("old".into()),
+            folder: None,
+        };
+        assert_eq!(
+            ids(&resolve_targets_for(
+                &before,
+                None,
+                TargetMode::Tag,
+                &HashSet::new(),
+                false,
+                &old_tag,
+            )),
+            vec!["a"]
+        );
+
+        // A later snapshot reflects vault edits of the same open session.
+        let after = vec![tagged_session(
+            "a",
+            true,
+            false,
+            &["new"],
+            &["New", "Nested"],
+        )];
+        assert!(
+            resolve_targets_for(
+                &after,
+                None,
+                TargetMode::Tag,
+                &HashSet::new(),
+                false,
+                &old_tag,
+            )
+            .targets
+            .is_empty()
+        );
+        let new_tag = TargetDestination {
+            tag: Some("new".into()),
+            folder: None,
+        };
+        assert_eq!(
+            ids(&resolve_targets_for(
+                &after,
+                None,
+                TargetMode::Tag,
+                &HashSet::new(),
+                false,
+                &new_tag,
+            )),
+            vec!["a"]
+        );
+        let new_folder = TargetDestination {
+            tag: None,
+            folder: Some(vec!["New".into()]),
+        };
+        assert_eq!(
+            ids(&resolve_targets_for(
+                &after,
+                None,
+                TargetMode::Folder,
+                &HashSet::new(),
+                false,
+                &new_folder,
+            )),
+            vec!["a"]
+        );
+        let old_folder = TargetDestination {
+            tag: None,
+            folder: Some(vec!["Old".into()]),
+        };
+        assert!(
+            resolve_targets_for(
+                &after,
+                None,
+                TargetMode::Folder,
+                &HashSet::new(),
+                false,
+                &old_folder,
+            )
+            .targets
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn destination_catalog_deduplicates_tags_and_collects_nested_folders() {
+        let mut data = VaultData::default();
+        data.tree = vec![TreeNode::Folder {
+            id: "f1".into(),
+            name: "Production".into(),
+            children: vec![
+                TreeNode::Connection { id: "a".into() },
+                TreeNode::Folder {
+                    id: "f2".into(),
+                    name: "Database".into(),
+                    children: Vec::new(),
+                    highlight: Vec::new(),
+                    color: None,
+                },
+            ],
+            highlight: Vec::new(),
+            color: None,
+        }];
+        data.connections.insert(
+            "a".into(),
+            sshterm_core::vault::Connection {
+                id: "a".into(),
+                name: "app".into(),
+                tags: vec!["Prod".into()],
+                ..Default::default()
+            },
+        );
+        data.connections.insert(
+            "b".into(),
+            sshterm_core::vault::Connection {
+                id: "b".into(),
+                name: "db".into(),
+                tags: vec!["prod".into(), "#DB".into()],
+                ..Default::default()
+            },
+        );
+        let catalog = DestinationCatalog::from_vault_data(&data);
+        assert_eq!(catalog.tags, vec!["DB".to_string(), "Prod".to_string()]);
+        assert_eq!(
+            catalog.folders,
+            vec![
+                vec!["Production".to_string()],
+                vec!["Production".to_string(), "Database".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerous_commands_are_detected_across_shells_and_wrappers() {
+        for command in [
+            "rm -rf /",
+            "rm -fr build",
+            "rm --recursive dir",
+            "sudo rm -r /var/tmp/x",
+            "echo ok && rm -rf *",
+            "dd if=/dev/zero of=/dev/sda",
+            "mkfs.ext4 /dev/sdb1",
+            "shutdown -h now",
+            "reboot",
+            "systemctl reboot",
+            "init 0",
+            "kill -9 1234",
+            "pkill nginx",
+            "Remove-Item -Recurse -Force C:\\temp",
+            "del /s /q build",
+            "format c:",
+            "chmod -R 777 /srv",
+            "git reset --hard",
+        ] {
+            assert!(
+                is_dangerous_command(command),
+                "should be dangerous: {command}"
+            );
+        }
+        for command in [
+            "ls -la",
+            "echo \"rm -rf /\"",
+            "rm notes.txt",
+            "git status",
+            "sudo apt update",
+            "cat /etc/hostname",
+        ] {
+            assert!(!is_dangerous_command(command), "should be safe: {command}");
+        }
+    }
+
+    #[test]
+    fn confirmation_rules_cover_dangerous_multiline_and_multi_target() {
+        assert_eq!(confirmation_reason("ls -la", 1, false), None);
+        assert_eq!(
+            confirmation_reason("ls -la", 3, true),
+            Some(ConfirmationReason::MultiTarget)
+        );
+        assert_eq!(confirmation_reason("ls -la", 3, false), None);
+        assert_eq!(
+            confirmation_reason("ls -la\npwd", 1, false),
+            Some(ConfirmationReason::Multiline)
+        );
+        assert_eq!(
+            confirmation_reason("rm -rf /tmp/x", 1, false),
+            Some(ConfirmationReason::Dangerous)
+        );
+        assert_eq!(
+            confirmation_reason("echo ok && rm -rf /", 3, false),
+            Some(ConfirmationReason::Dangerous)
+        );
     }
 }
