@@ -41,12 +41,21 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   ratios use weighted dock slot hints; SFTP/local tabs and terminal contents are
   intentionally excluded. See
   [docs/productivity-pd4.md](docs/productivity-pd4.md).
-- **PD5 — Runner primitives (partial).** Added step parsing, variable
-  interpolation and bounded expect matching. Execution lifecycle, script
-  metadata/UI and session integration remain. See
+- **PD5 — Runner core and script variables (implemented).** The core runner now
+  covers line-oriented parsing (`send`, `send_raw`, `expect`/`expect_regex`,
+  `sleep`, `confirm`, `secret`, `run`), a 10-second default expect timeout with
+  `timeout`/`on_timeout` policies, async execution through `Session` and
+  `RunnerHooks`, cooperative cancellation between steps with limited in-flight
+  hooks, depth-limited `run` nesting, variable schema and
+  precedence/required/choice resolution, outbound-only protected secret
+  interpolation with redacted `Debug`/reports, a 64 KiB ANSI-stripping
+  chunk-safe `OutputBuffer`, and vault variable metadata read/save APIs with
+  legacy-library compatibility. Conditionals, loops, output capture and GPUI
+  session/post-login integration are not included. See
   [docs/productivity-pd5.md](docs/productivity-pd5.md).
-- **PD6 — Post-login (not implemented).** Depends on PD5 execution and output
-  observation; see the PD5 integration notes before starting.
+- **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
+  core runner/script-variable foundation is in place, but the GPUI session
+  adapter, post-login flow and prompt UI remain unimplemented.
 
 ## Development and validation
 

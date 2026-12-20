@@ -13,6 +13,75 @@ pub const MAX_NAME_CHARS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+pub enum ScriptVariable {
+    Text {
+        name: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_required")]
+        required: bool,
+        #[serde(default)]
+        default: String,
+    },
+    Choice {
+        name: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_required")]
+        required: bool,
+        #[serde(default)]
+        choices: Vec<String>,
+        #[serde(default)]
+        default: String,
+    },
+    Secret {
+        name: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default = "default_required")]
+        required: bool,
+    },
+}
+
+fn default_required() -> bool {
+    true
+}
+
+fn validate_variables(variables: &[ScriptVariable]) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for variable in variables {
+        let (name, choices, default) = match variable {
+            ScriptVariable::Text { name, .. } | ScriptVariable::Secret { name, .. } => {
+                (name, None, None)
+            }
+            ScriptVariable::Choice {
+                name,
+                choices,
+                default,
+                ..
+            } => (name, Some(choices), Some(default)),
+        };
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(ScriptError::InvalidVariable);
+        }
+        if let Some(options) = choices {
+            let mut unique = std::collections::HashSet::new();
+            if options.is_empty()
+                || options.iter().any(|x| x.is_empty() || !unique.insert(x))
+                || default.is_some_and(|d| !d.is_empty() && !options.contains(d))
+            {
+                return Err(ScriptError::InvalidVariable);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScriptNode {
     Folder {
         id: String,
@@ -31,6 +100,8 @@ pub enum ScriptNode {
         /// Shown as a one-click button under the command console.
         #[serde(default)]
         favorite: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        variables: Vec<ScriptVariable>,
     },
 }
 
@@ -101,6 +172,7 @@ pub struct ScriptDetail {
     pub body: String,
     pub folder_id: Option<String>,
     pub favorite: bool,
+    pub variables: Vec<ScriptVariable>,
 }
 
 /// A favorite script as the console's quick-load row needs it.
@@ -120,6 +192,7 @@ pub enum ScriptError {
     NotFound,
     NotFolder,
     Cycle,
+    InvalidVariable,
 }
 
 impl ScriptError {
@@ -131,6 +204,7 @@ impl ScriptError {
             Self::NotFound => "not_found",
             Self::NotFolder => "not_found",
             Self::Cycle => "cycle",
+            Self::InvalidVariable => "invalid_variable",
         }
     }
 }
@@ -261,6 +335,7 @@ impl ScriptsData {
                         body,
                         updated_at,
                         favorite,
+                        ..
                     } => ScriptSummary::Script {
                         id: id.clone(),
                         name: name.clone(),
@@ -281,6 +356,7 @@ impl ScriptsData {
                 name,
                 body,
                 favorite,
+                variables,
                 ..
             }) => Ok(ScriptDetail {
                 id: id.clone(),
@@ -288,6 +364,7 @@ impl ScriptsData {
                 body: body.clone(),
                 folder_id: parent_of(&self.tree, id, None).flatten(),
                 favorite: *favorite,
+                variables: variables.clone(),
             }),
             _ => Err(ScriptError::NotFound),
         }
@@ -326,9 +403,28 @@ impl ScriptsData {
         now: u64,
         favorite: Option<bool>,
     ) -> Result<String> {
+        self.save_script_with_variables(id, parent, name, body, overwrite, now, favorite, None)
+    }
+
+    /// Saves a script and optionally replaces its variable declarations. `None` preserves
+    /// existing declarations and creates new scripts without declarations.
+    pub fn save_script_with_variables(
+        &mut self,
+        id: Option<&str>,
+        parent: Option<&str>,
+        name: &str,
+        body: &str,
+        overwrite: bool,
+        now: u64,
+        favorite: Option<bool>,
+        variables: Option<Vec<ScriptVariable>>,
+    ) -> Result<String> {
         let name = validate_name(name)?;
         if body.len() > MAX_SCRIPT_BYTES {
             return Err(ScriptError::TooLarge);
+        }
+        if let Some(vars) = &variables {
+            validate_variables(vars)?;
         }
         match id {
             Some(id) => {
@@ -344,6 +440,7 @@ impl ScriptsData {
                     body: old_body,
                     updated_at,
                     favorite: mark,
+                    variables: old_variables,
                     ..
                 } = &mut node
                 {
@@ -351,6 +448,9 @@ impl ScriptsData {
                     *updated_at = now;
                     if let Some(flag) = favorite {
                         *mark = flag;
+                    }
+                    if let Some(vars) = variables.clone() {
+                        *old_variables = vars;
                     }
                 }
                 node.set_name(name);
@@ -366,12 +466,16 @@ impl ScriptsData {
                             body: old_body,
                             updated_at,
                             favorite: mark,
+                            variables: old_variables,
                             ..
                         } if overwrite => {
                             *old_body = body.to_string();
                             *updated_at = now;
                             if let Some(flag) = favorite {
                                 *mark = flag;
+                            }
+                            if let Some(vars) = variables.clone() {
+                                *old_variables = vars;
                             }
                             Ok(id.clone())
                         }
@@ -385,6 +489,7 @@ impl ScriptsData {
                     body: body.to_string(),
                     updated_at: now,
                     favorite: favorite.unwrap_or(false),
+                    variables: variables.unwrap_or_default(),
                 });
                 Ok(id)
             }
@@ -747,6 +852,87 @@ mod tests {
         let json = r#"{"version":1,"tree":[{"type":"script","id":"a","name":"n","body":"b","updated_at":1}]}"#;
         let data: ScriptsData = serde_json::from_str(json).unwrap();
         assert!(!data.get("a").unwrap().favorite);
+    }
+
+    #[test]
+    fn old_libraries_without_variables_load_and_variables_roundtrip() {
+        let legacy = r#"{"version":1,"tree":[{"type":"script","id":"a","name":"n","body":"echo ${HOST}","updated_at":1}]}"#;
+        let data: ScriptsData = serde_json::from_str(legacy).unwrap();
+        match &data.tree[0] {
+            ScriptNode::Script { variables, .. } => assert!(variables.is_empty()),
+            _ => panic!("expected script"),
+        }
+
+        let configured = ScriptsData {
+            version: SCRIPTS_VERSION,
+            tree: vec![ScriptNode::Script {
+                id: "a".into(),
+                name: "n".into(),
+                body: "echo ${HOST} ${TOKEN}".into(),
+                updated_at: 1,
+                favorite: true,
+                variables: vec![
+                    ScriptVariable::Text {
+                        name: "HOST".into(),
+                        label: "Host".into(),
+                        required: true,
+                        default: "db.example".into(),
+                    },
+                    ScriptVariable::Secret {
+                        name: "TOKEN".into(),
+                        label: "Token".into(),
+                        required: true,
+                    },
+                    ScriptVariable::Choice {
+                        name: "REGION".into(),
+                        label: "Region".into(),
+                        required: false,
+                        choices: vec!["east".into(), "west".into()],
+                        default: "east".into(),
+                    },
+                ],
+            }],
+        };
+        let json = serde_json::to_string(&configured).unwrap();
+        let restored: ScriptsData = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, configured);
+    }
+
+    #[test]
+    fn variable_metadata_has_serde_defaults() {
+        let json = r#"[
+            {"type":"text","name":"HOST"},
+            {"type":"secret","name":"TOKEN"},
+            {"type":"choice","name":"REGION"}
+        ]"#;
+        let variables: Vec<ScriptVariable> = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            variables[0],
+            ScriptVariable::Text {
+                name: "HOST".into(),
+                label: String::new(),
+                required: true,
+                default: String::new()
+            }
+        );
+        assert_eq!(
+            variables[1],
+            ScriptVariable::Secret {
+                name: "TOKEN".into(),
+                label: String::new(),
+                required: true
+            }
+        );
+        assert_eq!(
+            variables[2],
+            ScriptVariable::Choice {
+                name: "REGION".into(),
+                label: String::new(),
+                required: true,
+                choices: Vec::new(),
+                default: String::new()
+            }
+        );
     }
 
     #[test]

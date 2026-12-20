@@ -12,6 +12,7 @@ pub mod highlight;
 pub mod local_fs;
 pub mod logger;
 pub mod paths;
+pub mod runner;
 pub mod script_store;
 pub mod session;
 pub mod sftp;

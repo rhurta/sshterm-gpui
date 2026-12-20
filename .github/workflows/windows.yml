@@ -6,7 +6,7 @@ on:
       - main
       - "feature/**"
       - "fix/**"
-      - "chore/**"
+      - "feat/**"
   pull_request:
   workflow_dispatch:
 

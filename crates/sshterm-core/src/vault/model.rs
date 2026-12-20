@@ -176,6 +176,13 @@ pub struct Connection {
     pub sftp: Option<SftpOptions>,
     /// Rule-set names for M6b. A folder may pass them down to its children.
     pub highlight: Vec<String>,
+    /// Plain-text commands sent after login (never contains credential metadata).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_login: String,
+    #[serde(default)]
+    pub post_login_enabled: bool,
+    #[serde(default)]
+    pub post_login_reconnect: bool,
     /// Legacy M1-M3 field named `password` in JSON. It is consumed by
     /// `migrate_legacy()` and never written back after migration.
     #[serde(rename = "password", default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +211,9 @@ impl Default for Connection {
             tunnels: Vec::new(),
             sftp: None,
             highlight: Vec::new(),
+            post_login: String::new(),
+            post_login_enabled: false,
+            post_login_reconnect: false,
             legacy_password: None,
         }
     }
@@ -803,6 +813,26 @@ mod tests {
         assert_eq!(restored.note_preview(), Some("first line"));
         assert!(restored.has_tag("#PROD"));
         assert!(!restored.has_tag("staging"));
+    }
+
+    #[test]
+    fn post_login_fields_default_for_legacy_connections_and_roundtrip() {
+        let legacy: Connection =
+            serde_json::from_str(r#"{"id":"c1","name":"old","host":"h","port":22,"user":"u"}"#)
+                .unwrap();
+        assert!(legacy.post_login.is_empty());
+        assert!(!legacy.post_login_enabled);
+        assert!(!legacy.post_login_reconnect);
+
+        let configured = Connection {
+            post_login: "tmux attach -t work\necho ready".into(),
+            post_login_enabled: true,
+            post_login_reconnect: true,
+            ..Connection::default()
+        };
+        let json = serde_json::to_string(&configured).unwrap();
+        let restored: Connection = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, configured);
     }
 
     #[test]

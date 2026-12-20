@@ -3,9 +3,11 @@
 //! `gpui_kit::assets::AllAssets` embeds the whole Lucide catalog (~1,800 SVGs,
 //! ~7 MB). The app only draws a few dozen icons, so it registers the default
 //! component bundle (what gpui-component itself needs) plus the handful of extra
-//! icons listed below. If a new `gpui_kit::assets::IconName` variant that is not
-//! in the default bundle is used, add it to `ExtraIcons`; the test at the bottom
-//! checks that every listed icon resolves.
+//! icons listed in [`ExtraIcons`] in this file.
+//!
+//! Rule: when adding an icon that is not in the gpui default icon bundle, add
+//! and register it in [`ExtraIcons`] in this file. The test at the bottom checks
+//! that every listed icon resolves.
 
 use std::borrow::Cow;
 
@@ -29,6 +31,8 @@ icon_assets!(
         SquareSplitVertical,
         Trash,
         X,
+        Save,
+        Regex,
     ]
 );
 
@@ -75,6 +79,8 @@ mod tests {
             IconName::SquareSplitVertical,
             IconName::Trash,
             IconName::X,
+            IconName::Save,
+            IconName::Regex,
         ] {
             let path = icon.path();
             assert!(

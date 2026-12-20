@@ -924,7 +924,10 @@ impl Render for TerminalView {
                                         .ghost()
                                         .small()
                                         .selected(self.search_regex_mode)
-                                        .label(".*")
+                                        .icon(
+                                            Icon::new(gpui_kit::assets::IconName::Regex)
+                                                .size(px(16.0)),
+                                        )
                                         .tooltip(crate::i18n::tr("search.regex_tooltip"))
                                         .accessibility_label(crate::i18n::tr(
                                             "search.regex_tooltip",
