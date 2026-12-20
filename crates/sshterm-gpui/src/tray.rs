@@ -8,7 +8,6 @@ use tray_icon::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindow};
 
-use crate::app_icon;
 use crate::i18n;
 use crate::workspace::Workspace;
 
@@ -87,10 +86,10 @@ pub fn install(cx: &mut App, main_window: AnyWindowHandle, workspace: WeakEntity
     })
     .detach();
 
-    let icon_image = app_icon::window_icon().expect("failed to decode the system tray icon");
-    let (width, height) = icon_image.dimensions();
-    let icon = Icon::from_rgba(icon_image.as_raw().clone(), width, height)
-        .expect("failed to create the system tray icon");
+    // Use the executable's icon resource (assets/icon.ico via app.rc) so the
+    // tray matches the app window/taskbar artwork instead of decoding icon.png.
+    let icon = Icon::from_resource(1, Some((32, 32)))
+        .expect("failed to load the application icon for the system tray");
     let open_item = MenuItem::with_id("open", i18n::tr("tray.open"), true, None);
     let lock_item = MenuItem::with_id("lock", i18n::tr("tray.lock"), true, None);
     let exit_item = MenuItem::with_id("exit", i18n::tr("tray.exit"), true, None);
