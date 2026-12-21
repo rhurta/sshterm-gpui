@@ -8,15 +8,23 @@ use async_trait::async_trait;
 
 mod buffer;
 mod exec;
+mod expr;
 mod parse;
+mod scope;
 #[cfg(test)]
 mod tests;
+mod value;
 mod vars;
+
+use crate::vault::scripts::ScriptVariable;
 
 pub use buffer::OutputBuffer;
 pub use exec::execute;
+pub use expr::{CmpOp, Expr, parse_expr};
 pub use parse::parse;
-pub use vars::{Variables, resolve_variables};
+pub use scope::scope_script;
+pub use value::Value;
+pub use vars::{Variables, merge_declarations, resolve_variables};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpectPattern {
@@ -44,10 +52,40 @@ pub enum Step {
         prompt: String,
     },
     Run(String),
+    /// `default: name = expr`: assigns only when the variable is missing or empty.
+    Default {
+        name: String,
+        expr: Expr,
+    },
+    /// `set: name = expr`
+    Set {
+        name: String,
+        expr: Expr,
+    },
+    /// `unset: name`
+    Unset(String),
+    /// `append: list = expr`
+    Append {
+        name: String,
+        expr: Expr,
+    },
+    /// `if` / `elif` / `else` / `end`. Only the first arm whose condition is
+    /// true runs; `otherwise` runs when none is.
+    If {
+        arms: Vec<IfArm>,
+        otherwise: Option<Vec<Step>>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IfArm {
+    pub condition: Expr,
+    pub body: Vec<Step>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Script {
     pub steps: Vec<Step>,
+    /// Inputs declared with `param:` lines in the script body.
+    pub params: Vec<ScriptVariable>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunnerError(pub String);

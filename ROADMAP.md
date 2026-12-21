@@ -53,6 +53,15 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   legacy-library compatibility. Conditionals, loops, output capture and GPUI
   session/post-login integration are not included. See
   [docs/productivity-pd5.md](docs/productivity-pd5.md).
+- **S1 — Scripting: variables, expressions and conditionals (implemented).** The
+  runner module is split into `parse`, `vars`, `expr`, `exec`, `scope` and
+  `buffer`. Scripts gain `param:` input declarations (merged with the vault
+  metadata, `param:` wins), `default:`, `set:`, `unset:` and `append:`, list
+  values, an expression language and `if` / `elif` / `else` / `end` blocks. The
+  literal-brace escape is now `\{{`. See
+  [docs/scripting-s1.md](docs/scripting-s1.md). Output capture, text and list
+  functions (S2) and `foreach` and the other control operations (S3) are not
+  included.
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session
   adapter, post-login flow and prompt UI remain unimplemented.

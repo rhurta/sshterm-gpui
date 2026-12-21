@@ -35,13 +35,13 @@ Unknown operations and malformed lines fail parsing. Only `expect`/`expect_regex
 - Steps append `StepStatus::Completed` to `RunReport::steps` in execution order; a `Run` step's completion is appended after its nested script finishes. Errors return early without recording the failing step as completed.
 - Cancellation is checked before every step and again immediately after each non-`Run` step finishes. If the flag is set before a step, `execute` returns `Ok(RunReport)` with a final `StepStatus::Cancelled` and runs nothing further. If the flag is set while a step is running, that step may finish and be recorded as `Completed` before `Cancelled` is appended. `Send`, `SendRaw`, `Confirm`, and `Secret` have no in-flight cancellation mechanism. Default `expect_cancellable`/`sleep_cancellable` observe the flag only before starting their operation; sessions may override them to poll during waits. Cancellation is therefore cooperative, not preemptive. A default-session expect that short-circuits on cancellation returns `false`, which can surface as `expect timed out` under `Abort`.
 
-`RunReport` contains only step statuses. There are no conditions, loops, output capture, or logging in `execute`.
+`RunReport` contains only step statuses. There are no loops, output capture, or logging in `execute`; conditionals and variable assignment arrived with S1 (see [scripting-s1.md](scripting-s1.md)).
 
 ## Variables and secret handling
 
-`Variables` holds resolved string values and a list of protected names.
+`Variables` holds resolved values (a text or, since S1, a list of texts), a list of protected names and the set of read-only built-ins.
 
-- General interpolation supports `{{name}}`, `{{name|default}}`, and `{{{{` for a literal `{{`. Names are trimmed, values are inserted verbatim without recursive expansion, a missing name without a default returns `missing variable: <name>`, and an unterminated `{{` returns `unterminated variable`.
+- General interpolation supports `{{name}}`, `{{name|default}}`, and `\{{` for a literal `{{` (S1 replaced the former `{{{{` escape). Names are trimmed, values are inserted verbatim without recursive expansion, a missing name without a default returns `missing variable: <name>`, and an unterminated `{{` returns `unterminated variable`.
 - Protected names fail general interpolation with `protected variable cannot be interpolated`. General interpolation is used for expect patterns, confirm prompts, and secret prompts.
 - Outbound interpolation, used by `Send` and `SendRaw`, is the only interpolation path that allows protected values. A secret can therefore be expanded only into text sent to the session.
 - `Variables`' custom `Debug` prints keys and protected names but never values. `RunReport` stores statuses only, and runner-generated errors contain names rather than interpolated values. Secret text is passed to `Session::send`/`send_raw` by design, so session and hook implementations remain responsible for not logging their inputs.

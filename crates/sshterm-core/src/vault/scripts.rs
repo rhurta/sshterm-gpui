@@ -11,7 +11,7 @@ pub const SCRIPTS_VERSION: u32 = 1;
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 pub const MAX_NAME_CHARS: usize = 100;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ScriptVariable {
     Text {

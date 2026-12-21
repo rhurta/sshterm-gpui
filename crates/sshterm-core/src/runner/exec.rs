@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
+use super::expr::{eval, eval_bool};
 use super::{
     ExpectPattern, RunReport, RunnerError, RunnerHooks, Script, Session, Step, StepStatus,
-    TimeoutPolicy, Variables,
+    TimeoutPolicy, Value, Variables,
 };
 
 /// Execute scripts against a session. `cancelled` is checked before every step;
@@ -17,20 +18,23 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
 ) -> Result<RunReport, RunnerError> {
     let mut report = RunReport { steps: Vec::new() };
     use std::sync::atomic::Ordering;
-    let mut stack: Vec<(&Script, usize, usize)> = vec![(script, 0, 0)];
+    // Each frame is a slice of steps (a script body or one `if` branch), the
+    // position inside it and the `run:` depth. `usize::MAX` marks the end of a
+    // nested `run:`.
+    let mut stack: Vec<(&[Step], usize, usize)> = vec![(script.steps.as_slice(), 0, 0)];
     while let Some((current, index, depth)) = stack.pop() {
         if index == usize::MAX {
             report.steps.push(StepStatus::Completed);
             continue;
         }
-        if index >= current.steps.len() {
+        if index >= current.len() {
             continue;
         }
         if cancelled.load(Ordering::Relaxed) {
             report.steps.push(StepStatus::Cancelled);
             return Ok(report);
         }
-        let step = &current.steps[index];
+        let step = &current[index];
         stack.push((current, index + 1, depth));
         match step {
             Step::Send(s) => session.send(&variables.interpolate_outbound(s)?).await?,
@@ -78,8 +82,38 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
                     .get(name)
                     .ok_or_else(|| RunnerError(format!("unknown script: {name}")))?;
                 stack.push((current, usize::MAX, depth));
-                stack.push((child, 0, depth + 1));
+                stack.push((child.steps.as_slice(), 0, depth + 1));
                 continue;
+            }
+            Step::Set { name, expr } => {
+                let value = eval(expr, variables)?;
+                variables.assign(name, value)?;
+            }
+            Step::Default { name, expr } => {
+                variables.check_assignable(name)?;
+                if variables.is_unset_or_empty(name) {
+                    let value = eval(expr, variables)?;
+                    variables.assign(name, value)?;
+                }
+            }
+            Step::Unset(name) => variables.unset(name)?,
+            Step::Append { name, expr } => {
+                let Value::Text(item) = eval(expr, variables)? else {
+                    return Err(RunnerError("append needs a text value".into()));
+                };
+                variables.append(name, item)?;
+            }
+            Step::If { arms, otherwise } => {
+                let mut chosen: Option<&[Step]> = None;
+                for arm in arms {
+                    if eval_bool(&arm.condition, variables)? {
+                        chosen = Some(arm.body.as_slice());
+                        break;
+                    }
+                }
+                if let Some(body) = chosen.or(otherwise.as_deref()) {
+                    stack.push((body, 0, depth));
+                }
             }
         }
         report.steps.push(StepStatus::Completed);

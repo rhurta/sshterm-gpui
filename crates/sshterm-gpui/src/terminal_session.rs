@@ -595,8 +595,9 @@ fn load_library_scripts(
     })?;
     let selected = runner::parse(&detail.body)
         .map_err(|error| format!("{label} \"{}\" is invalid: {error}", detail.name))?;
+    let (selected_declarations, _) = runner::merge_declarations(&detail.variables, &selected);
     let variables = runner::resolve_variables(
-        &detail.variables,
+        &selected_declarations,
         &HashMap::new(),
         &HashMap::new(),
         &HashMap::new(),
@@ -616,11 +617,12 @@ fn load_library_scripts(
             let Ok(script) = runner::parse(&detail.body) else {
                 continue;
             };
+            let (declarations, _) = runner::merge_declarations(&detail.variables, &script);
             library.insert(
                 name,
                 PostLoginLibraryScript {
                     script,
-                    declarations: detail.variables,
+                    declarations,
                 },
             );
         }
@@ -678,88 +680,7 @@ fn scope_script_variables(
             ScriptVariable::Secret { .. } => variables.protect(scoped_name),
         }
     }
-    let steps = script
-        .steps
-        .iter()
-        .map(|step| match step {
-            runner::Step::Send(text) => {
-                runner::Step::Send(rewrite_scoped_variables(text, &declared, scope))
-            }
-            runner::Step::SendRaw(text) => {
-                runner::Step::SendRaw(rewrite_scoped_variables(text, &declared, scope))
-            }
-            runner::Step::Expect {
-                pattern,
-                timeout,
-                on_timeout,
-            } => {
-                let pattern = match pattern {
-                    ExpectPattern::Literal(text) => {
-                        ExpectPattern::Literal(rewrite_scoped_variables(text, &declared, scope))
-                    }
-                    ExpectPattern::Regex(text) => {
-                        ExpectPattern::Regex(rewrite_scoped_variables(text, &declared, scope))
-                    }
-                };
-                runner::Step::Expect {
-                    pattern,
-                    timeout: *timeout,
-                    on_timeout: *on_timeout,
-                }
-            }
-            runner::Step::Confirm(prompt) => {
-                runner::Step::Confirm(rewrite_scoped_variables(prompt, &declared, scope))
-            }
-            runner::Step::Secret { name, prompt } => runner::Step::Secret {
-                name: name.clone(),
-                prompt: rewrite_scoped_variables(prompt, &declared, scope),
-            },
-            runner::Step::Sleep(duration) => runner::Step::Sleep(*duration),
-            runner::Step::Run(name) => runner::Step::Run(name.clone()),
-        })
-        .collect();
-    Ok(Script { steps })
-}
-
-fn rewrite_scoped_variables(input: &str, declared: &HashSet<&str>, scope: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + 2..];
-        if let Some(tail) = rest.strip_prefix("{{") {
-            out.push_str("{{{{");
-            rest = tail;
-            continue;
-        }
-        let Some(end) = rest.find("}}") else {
-            out.push_str("{{");
-            out.push_str(rest);
-            return out;
-        };
-        let token = &rest[..end];
-        rest = &rest[end + 2..];
-        let (name, default) = token
-            .split_once('|')
-            .map_or((token, None), |(name, default)| (name, Some(default)));
-        let name = name.trim();
-        if declared.contains(name) {
-            out.push_str("{{");
-            out.push_str(scope);
-            out.push_str(name);
-            if let Some(default) = default {
-                out.push('|');
-                out.push_str(default);
-            }
-            out.push_str("}}");
-        } else {
-            out.push_str("{{");
-            out.push_str(token);
-            out.push_str("}}");
-        }
-    }
-    out.push_str(rest);
-    out
+    Ok(runner::scope_script(script, &declared, scope))
 }
 
 /// Hooks for post-login scripts: interactive confirm/secret prompts need a UI

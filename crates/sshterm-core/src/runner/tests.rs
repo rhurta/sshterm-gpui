@@ -1,5 +1,5 @@
-use crate::vault::scripts::ScriptVariable;
 use super::*;
+use crate::vault::scripts::ScriptVariable;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -237,8 +237,7 @@ fn expect_option_text_inside_quoted_and_slash_patterns_is_preserved() {
 }
 #[test]
 fn expect_plain_pattern_text_is_preserved() {
-    let script =
-        parse("expect: hello world\nexpect: user=name\nexpect: /a b/ timeout=1s").unwrap();
+    let script = parse("expect: hello world\nexpect: user=name\nexpect: /a b/ timeout=1s").unwrap();
     assert!(matches!(
         &script.steps[0],
         Step::Expect { pattern: ExpectPattern::Literal(s), .. } if s == "hello world"
@@ -259,7 +258,7 @@ fn interpolation_defaults_escape_and_protect() {
     v.insert("host", "db");
     v.protect("password");
     assert_eq!(
-        v.interpolate("{{host}} {{missing|ok}} {{{{x").unwrap(),
+        v.interpolate("{{host}} {{missing|ok}} \\{{x").unwrap(),
         "db ok {{x"
     );
     assert!(v.interpolate("{{password}}").is_err())
@@ -278,7 +277,7 @@ fn declared_variables_follow_precedence_and_validate() {
     let mut runtime = HashMap::new();
     runtime.insert("mode".into(), "safe".into());
     let vars = resolve_variables(&decl, &HashMap::new(), &connection, &runtime).unwrap();
-    assert_eq!(vars.values.get("mode").map(String::as_str), Some("safe"));
+    assert_eq!(vars.get_text("mode"), Some("safe"));
     runtime.insert("mode".into(), "bad".into());
     assert!(resolve_variables(&decl, &HashMap::new(), &connection, &runtime).is_err());
 }
@@ -291,8 +290,7 @@ fn missing_optional_declared_text_resolves_to_empty() {
         required: false,
         default: String::new(),
     }];
-    let vars =
-        resolve_variables(&decl, &HashMap::new(), &HashMap::new(), &HashMap::new()).unwrap();
+    let vars = resolve_variables(&decl, &HashMap::new(), &HashMap::new(), &HashMap::new()).unwrap();
     assert_eq!(vars.interpolate("value={{optional}}"), Ok("value=".into()));
 }
 #[test]
@@ -350,6 +348,7 @@ fn output_buffer_discards_chunked_csi_and_osc_sequences() {
 #[tokio::test]
 async fn executor_preserves_expect_then_send_order() {
     let script = Script {
+        params: Vec::new(),
         steps: vec![
             Step::Send("login".into()),
             Step::Expect {
@@ -436,6 +435,7 @@ async fn nested_run_rejects_depth_greater_than_five() {
 #[tokio::test]
 async fn executor_reports_scripted_expect_timeout() {
     let script = Script {
+        params: Vec::new(),
         steps: vec![Step::Expect {
             pattern: ExpectPattern::Literal("ready".into()),
             timeout: Duration::from_secs(30),
@@ -474,6 +474,7 @@ async fn continue_timeout_allows_following_send() {
 #[tokio::test]
 async fn executor_returns_cancelled_before_running_a_step() {
     let script = Script {
+        params: Vec::new(),
         steps: vec![Step::Send("must-not-send".into())],
     };
     let mut session = SimSession::with_expect_results([]);
@@ -493,6 +494,7 @@ async fn executor_returns_cancelled_before_running_a_step() {
 async fn executor_keeps_secret_out_of_report_and_debug_events() {
     let secret = "super-secret-value";
     let script = Script {
+        params: Vec::new(),
         steps: vec![Step::Secret {
             name: "password".into(),
             prompt: "Password".into(),
@@ -514,4 +516,664 @@ async fn executor_keeps_secret_out_of_report_and_debug_events() {
     assert!(!report_debug.contains(secret));
     assert!(!session_debug.contains(secret));
     assert!(!hooks_debug.contains(secret));
+}
+
+// ---------------------------------------------------------------------------
+// S1: variables, expressions and `if` blocks
+// ---------------------------------------------------------------------------
+
+fn eval_with(source: &str, vars: &Variables) -> Result<Value, RunnerError> {
+    let expr = parse_expr(source).unwrap_or_else(|e| panic!("parse {source:?}: {e}"));
+    super::expr::eval(&expr, vars)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn list(items: &[&str]) -> Value {
+    Value::List(items.iter().map(|item| item.to_string()).collect())
+}
+
+fn run_script(
+    source: &str,
+    variables: &mut Variables,
+) -> (Result<RunReport, RunnerError>, Vec<String>) {
+    let script = parse(source).unwrap();
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let cancelled = AtomicBool::new(false);
+    let result = futures_block(run(&script, &mut session, &hooks, variables, &cancelled));
+    (result, session.events)
+}
+
+fn futures_block<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn escape_for_literal_braces_is_backslash_brace_brace() {
+    let mut v = Variables::default();
+    v.insert("host", "db");
+    assert_eq!(v.interpolate("\\{{host}} {{host}}").unwrap(), "{{host}} db");
+    // The old doubled-brace escape is gone: `{{{{x` is now an unterminated variable.
+    assert!(v.interpolate("{{{{x").is_err());
+}
+
+#[test]
+fn list_values_interpolate_joined_by_spaces() {
+    let mut v = Variables::default();
+    v.insert_value("ifs", list(&["ge-0/0/0", "ge-0/0/1"]));
+    assert_eq!(
+        v.interpolate("show {{ifs}}").unwrap(),
+        "show ge-0/0/0 ge-0/0/1"
+    );
+}
+
+#[test]
+fn expression_precedence_and_lazy_evaluation() {
+    let v = Variables::default();
+    assert_eq!(eval_with("not 'a' == 'b'", &v), Ok(text("true")));
+    assert_eq!(
+        eval_with("'1' == '1' or 'x' == 'y' and 'a' == 'b'", &v),
+        Ok(text("true"))
+    );
+    assert_eq!(
+        eval_with("('1' == '1' or 'x' == 'y') and 'a' == 'b'", &v),
+        Ok(text("false"))
+    );
+    // The right side is never evaluated, so the missing variable is not an error.
+    assert_eq!(eval_with("'' != '' and missing > 5", &v), Ok(text("false")));
+    assert_eq!(eval_with("'1' == '1' or missing", &v), Ok(text("true")));
+    assert!(eval_with("missing", &v).is_err());
+}
+
+#[test]
+fn comparisons_are_numeric_only_when_both_sides_are_numbers() {
+    let v = Variables::default();
+    assert_eq!(eval_with("'10' == '10.0'", &v), Ok(text("true")));
+    assert_eq!(eval_with("'abc' == 'abc'", &v), Ok(text("true")));
+    assert_eq!(eval_with("'abc' != 'abd'", &v), Ok(text("true")));
+    assert_eq!(eval_with("'9' < '10'", &v), Ok(text("true")));
+    assert_eq!(eval_with("-3 < 2", &v), Ok(text("true")));
+    assert_eq!(eval_with("2.5 >= 2.5", &v), Ok(text("true")));
+    assert!(eval_with("'abc' < '10'", &v).is_err());
+    assert!(eval_with("'inf' > '1'", &v).is_err());
+    assert!(eval_with("'1e3' > '1'", &v).is_err());
+    assert!(eval_with("'+5' > '1'", &v).is_err());
+}
+
+#[test]
+fn text_and_list_operators() {
+    let mut v = Variables::default();
+    v.insert("out", "interface ge-0/0/1 is down");
+    v.insert_value("ifs", list(&["a", "b", "c"]));
+    assert_eq!(eval_with("out contains 'is down'", &v), Ok(text("true")));
+    assert_eq!(
+        eval_with("out startswith 'interface'", &v),
+        Ok(text("true"))
+    );
+    assert_eq!(eval_with("out endswith 'down'", &v), Ok(text("true")));
+    assert_eq!(eval_with("out matches /GE-[0-9]+/i", &v), Ok(text("true")));
+    assert_eq!(eval_with("out matches /^down/", &v), Ok(text("false")));
+    assert_eq!(eval_with("ifs contains 'b'", &v), Ok(text("true")));
+    assert_eq!(eval_with("'c' in ifs", &v), Ok(text("true")));
+    assert_eq!(eval_with("'z' in ifs", &v), Ok(text("false")));
+    assert_eq!(eval_with("ifs == ['a', 'b', 'c']", &v), Ok(text("true")));
+    assert_eq!(eval_with("ifs == 'a'", &v), Ok(text("false")));
+    assert!(eval_with("ifs startswith 'a'", &v).is_err());
+    assert!(eval_with("'a' in 'abc'", &v).is_err());
+}
+
+#[test]
+fn list_literals_and_indexing() {
+    let mut v = Variables::default();
+    v.insert("x", "two");
+    assert_eq!(
+        eval_with("['one', x, 3]", &v),
+        Ok(list(&["one", "two", "3"]))
+    );
+    assert_eq!(eval_with("[]", &v), Ok(list(&[])));
+    assert_eq!(eval_with("['a', 'b', 'c'][0]", &v), Ok(text("a")));
+    assert_eq!(eval_with("['a', 'b', 'c'][-1]", &v), Ok(text("c")));
+    assert_eq!(eval_with("['a', 'b'][5]", &v), Ok(text("")));
+    assert_eq!(eval_with("['a', 'b'][-5]", &v), Ok(text("")));
+    assert!(eval_with("[['a']]", &v).is_err());
+    assert!(eval_with("'abc'[0]", &v).is_err());
+}
+
+#[test]
+fn truthiness_follows_the_documented_rules() {
+    for falsy in ["''", "'0'", "'false'", "'FALSE'", "[]"] {
+        assert_eq!(
+            eval_with(&format!("not {falsy}"), &Variables::default()),
+            Ok(text("true")),
+            "{falsy}"
+        );
+    }
+    for truthy in ["'x'", "'1'", "'no'", "['']"] {
+        assert_eq!(
+            eval_with(&format!("not {truthy}"), &Variables::default()),
+            Ok(text("false")),
+            "{truthy}"
+        );
+    }
+}
+
+#[test]
+fn expression_templates_interpolate_and_protect_secrets() {
+    let mut v = Variables::default();
+    v.insert("host", "db1");
+    v.insert("pw", "classified");
+    v.protect("pw");
+    assert_eq!(eval_with("'{{host}}-x'", &v), Ok(text("db1-x")));
+    assert_eq!(eval_with("\"{{host}}\" == 'db1'", &v), Ok(text("true")));
+    assert_eq!(eval_with("'it\\'s'", &v), Ok(text("it's")));
+    assert!(eval_with("pw", &v).is_err());
+    assert!(eval_with("'{{pw}}'", &v).is_err());
+}
+
+#[test]
+fn expression_syntax_errors_are_reported() {
+    for bad in [
+        "",
+        "'open",
+        "/open",
+        "a ==",
+        "a b",
+        "(a",
+        "[a",
+        "a[0",
+        "a = b",
+        "count(x)",
+        "x matches 'text'",
+        "x == /re/",
+        "/re/",
+        "x matches /(/",
+        "x matches /a/g",
+        "@",
+    ] {
+        assert!(parse_expr(bad).is_err(), "expected an error for {bad:?}");
+    }
+    assert_eq!(
+        parse_expr("count(x)").unwrap_err(),
+        "unknown function: count"
+    );
+    let deep = format!("{}1{}", "(".repeat(40), ")".repeat(40));
+    assert_eq!(
+        parse_expr(&deep).unwrap_err(),
+        "expression nested too deeply"
+    );
+}
+
+#[test]
+fn assign_unset_and_append_respect_readonly_and_secrets() {
+    let mut v = Variables::default();
+    v.insert("host", "db");
+    v.mark_readonly("host");
+    v.insert("pw", "classified");
+    v.protect("pw");
+    assert!(v.assign("host", text("x")).is_err());
+    assert!(v.assign("pw", text("x")).is_err());
+    assert!(v.unset("host").is_err());
+    assert!(v.append("pw", "x".into()).is_err());
+    assert_eq!(v.get_text("host"), Some("db"));
+
+    v.assign("mode", text("safe")).unwrap();
+    assert_eq!(v.get_text("mode"), Some("safe"));
+    assert!(v.append("mode", "x".into()).is_err());
+    v.unset("mode").unwrap();
+    v.unset("mode").unwrap();
+    assert_eq!(v.get("mode"), None);
+    v.append("items", "a".into()).unwrap();
+    v.append("items", "b".into()).unwrap();
+    assert_eq!(v.get("items"), Some(&list(&["a", "b"])));
+}
+
+#[test]
+fn param_declares_text_choice_and_secret_inputs() {
+    let script = parse(
+        "param: threshold default=85 label='Umbral de uso (%)'\n\
+         param: vrf default=ims choices=ims,mgmt,oam required label=VRF\n\
+         param: token secret required\n\
+         param: plain",
+    )
+    .unwrap();
+    assert_eq!(
+        script.params,
+        vec![
+            ScriptVariable::Text {
+                name: "threshold".into(),
+                label: "Umbral de uso (%)".into(),
+                required: false,
+                default: "85".into(),
+            },
+            ScriptVariable::Choice {
+                name: "vrf".into(),
+                label: "VRF".into(),
+                required: true,
+                choices: vec!["ims".into(), "mgmt".into(), "oam".into()],
+                default: "ims".into(),
+            },
+            ScriptVariable::Secret {
+                name: "token".into(),
+                label: String::new(),
+                required: true,
+            },
+            ScriptVariable::Text {
+                name: "plain".into(),
+                label: String::new(),
+                required: false,
+                default: String::new(),
+            },
+        ]
+    );
+    assert!(script.steps.is_empty());
+}
+
+#[test]
+fn param_rejects_invalid_declarations_with_line_numbers() {
+    for (source, line) in [
+        ("param:", 1),
+        ("send: x\nparam: 1bad", 2),
+        ("param: _hidden", 1),
+        ("param: a\nparam: a", 2),
+        ("param: a choices=x,y default=z", 1),
+        ("param: a choices=x,,y", 1),
+        ("param: a secret default=x", 1),
+        ("param: a mystery=1", 1),
+        ("param: a stray", 1),
+        ("param: a label='open", 1),
+        ("if: 'a'\nparam: a\nend", 2),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.starts_with(&format!("line {line}:")),
+            "{source:?} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn parses_assignment_operations() {
+    let script = parse(
+        "set: n = '3'\n\
+         default: vrf = 'ims'\n\
+         append: seen = n\n\
+         unset: n",
+    )
+    .unwrap();
+    assert_eq!(
+        script.steps,
+        vec![
+            Step::Set {
+                name: "n".into(),
+                expr: Expr::Text("3".into()),
+            },
+            Step::Default {
+                name: "vrf".into(),
+                expr: Expr::Text("ims".into()),
+            },
+            Step::Append {
+                name: "seen".into(),
+                expr: Expr::Var("n".into()),
+            },
+            Step::Unset("n".into()),
+        ]
+    );
+}
+
+#[test]
+fn assignment_syntax_errors_carry_line_numbers() {
+    for (source, line) in [
+        ("set: x", 1),
+        ("set: = 'a'", 1),
+        ("set: 1x = 'a'", 1),
+        ("set: _x = 'a'", 1),
+        ("send: ok\nset: x == 'a'", 2),
+        ("set: x =", 1),
+        ("append: x = count(y)", 1),
+        ("unset: ", 1),
+        ("unset: _x", 1),
+        ("default: a b = 'c'", 1),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.starts_with(&format!("line {line}:")),
+            "{source:?} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn parses_if_elif_else_with_and_without_colons() {
+    for terminator in ["else:\nsend: c\nend:", "else\nsend: c\nend"] {
+        let script = parse(&format!(
+            "send: before\nif: x == '1'\nsend: a\nelif: x == '2'\nsend: b\n{terminator}\nsend: after"
+        ))
+        .unwrap();
+        assert_eq!(script.steps.len(), 3);
+        assert_eq!(script.steps[0], Step::Send("before".into()));
+        assert_eq!(script.steps[2], Step::Send("after".into()));
+        let Step::If { arms, otherwise } = &script.steps[1] else {
+            panic!("expected if");
+        };
+        assert_eq!(arms.len(), 2);
+        assert_eq!(arms[0].body, vec![Step::Send("a".into())]);
+        assert_eq!(arms[1].body, vec![Step::Send("b".into())]);
+        assert_eq!(otherwise.as_deref(), Some(&[Step::Send("c".into())][..]));
+    }
+}
+
+#[test]
+fn parses_nested_if_and_if_without_else() {
+    let script = parse(
+        "if: a\n\
+         if: b\n\
+         send: inner\n\
+         end\n\
+         send: outer\n\
+         end",
+    )
+    .unwrap();
+    let Step::If { arms, otherwise } = &script.steps[0] else {
+        panic!("expected if");
+    };
+    assert!(otherwise.is_none());
+    assert_eq!(arms[0].body.len(), 2);
+    assert!(matches!(arms[0].body[0], Step::If { .. }));
+    assert_eq!(arms[0].body[1], Step::Send("outer".into()));
+}
+
+#[test]
+fn block_errors_report_the_offending_line() {
+    for (source, line, needle) in [
+        ("send: a\nif: x\nsend: b", 2, "never closed"),
+        ("if: x\nif: y\nend", 1, "never closed"),
+        ("end", 1, "without a matching if"),
+        ("else", 1, "without a matching if"),
+        ("elif: x", 1, "without a matching if"),
+        ("if: x\nelse\nelif: y\nend", 3, "elif after else"),
+        ("if: x\nelse\nelse\nend", 3, "duplicate else"),
+        ("if:\nend", 1, "missing condition"),
+        ("if: x\nelif:\nend", 2, "missing condition"),
+        ("if: x\nelse: now\nend", 2, "no arguments"),
+        ("if: x\nend: now", 2, "no arguments"),
+        ("if: x ==", 1, "expression"),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.starts_with(&format!("line {line}:")) && error.0.contains(needle),
+            "{source:?} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn blocks_nest_at_most_eight_levels() {
+    let build = |depth: usize| {
+        let mut source = String::new();
+        for _ in 0..depth {
+            source.push_str("if: 'x'\n");
+        }
+        source.push_str("send: deep\n");
+        for _ in 0..depth {
+            source.push_str("end\n");
+        }
+        source
+    };
+    assert!(parse(&build(8)).is_ok());
+    let error = parse(&build(9)).unwrap_err();
+    assert!(error.0.starts_with("line 9:") && error.0.contains("deeper than 8"));
+}
+
+#[test]
+fn merge_declarations_lets_param_replace_metadata() {
+    let metadata = vec![
+        ScriptVariable::Text {
+            name: "threshold".into(),
+            label: "From the form".into(),
+            required: true,
+            default: "50".into(),
+        },
+        ScriptVariable::Secret {
+            name: "token".into(),
+            label: String::new(),
+            required: true,
+        },
+    ];
+    let script = parse("param: threshold default=85").unwrap();
+    let (merged, warnings) = merge_declarations(&metadata, &script);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0], metadata[1]);
+    assert_eq!(
+        merged[1],
+        ScriptVariable::Text {
+            name: "threshold".into(),
+            label: String::new(),
+            required: false,
+            default: "85".into(),
+        }
+    );
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("threshold"));
+
+    let (all, none) = merge_declarations(&metadata, &parse("send: x").unwrap());
+    assert_eq!(all, metadata);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn if_runs_only_the_first_true_branch() {
+    let source = "if: mode == 'a'\nsend: A\nelif: mode == 'b'\nsend: B\nelif: mode == 'b' or mode == 'c'\nsend: C\nelse\nsend: other\nend\nsend: done";
+    for (mode, expected) in [
+        ("a", "send:A"),
+        ("b", "send:B"),
+        ("c", "send:C"),
+        ("z", "send:other"),
+    ] {
+        let mut variables = Variables::default();
+        variables.insert("mode", mode);
+        let (result, events) = run_script(source, &mut variables);
+        result.unwrap();
+        assert_eq!(events, [expected, "send:done"], "mode {mode}");
+    }
+}
+
+#[test]
+fn if_without_a_true_branch_and_without_else_runs_nothing() {
+    let mut variables = Variables::default();
+    let (result, events) = run_script("if: '0'\nsend: never\nend\nsend: after", &mut variables);
+    let report = result.unwrap();
+    assert_eq!(events, ["send:after"]);
+    assert_eq!(report.steps, vec![StepStatus::Completed; 2]);
+}
+
+#[tokio::test]
+async fn nested_if_and_run_share_the_frame_stack() {
+    let parent = parse("if: 'x'\nrun: child\nsend: after-run\nend\nsend: last").unwrap();
+    let child = parse("send: in-child\nif: '1' == '1'\nsend: child-branch\nend").unwrap();
+    let scripts = HashMap::from([(String::from("child"), child)]);
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(false);
+    let report = execute(
+        &parent,
+        &scripts,
+        &mut variables,
+        &mut session,
+        &hooks,
+        &cancelled,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        session.events,
+        [
+            "send:in-child",
+            "send:child-branch",
+            "send:after-run",
+            "send:last"
+        ]
+    );
+    // if + run + two sends in the child (+ its if) + after-run + last.
+    assert_eq!(report.steps.len(), 7);
+}
+
+#[test]
+fn set_default_append_and_unset_drive_later_steps() {
+    let mut variables = Variables::default();
+    variables.insert("retries", "5");
+    variables.insert("empty", "");
+    let (result, events) = run_script(
+        "default: retries = '3'\n\
+         default: empty = 'filled'\n\
+         default: fresh = 'new'\n\
+         set: ips = ['10.0.0.1']\n\
+         append: ips = '10.0.0.2'\n\
+         set: first = ips[0]\n\
+         send: ping {{retries}} {{empty}} {{fresh}} {{first}} {{ips}}\n\
+         unset: fresh\n\
+         send: {{fresh|gone}}",
+        &mut variables,
+    );
+    result.unwrap();
+    assert_eq!(
+        events,
+        [
+            "send:ping 5 filled new 10.0.0.1 10.0.0.1 10.0.0.2",
+            "send:gone"
+        ]
+    );
+}
+
+#[test]
+fn assignment_rules_are_enforced_at_run_time() {
+    let mut variables = Variables::default();
+    variables.insert("host", "db");
+    variables.mark_readonly("host");
+    variables.insert("pw", "classified");
+    variables.protect("pw");
+
+    for source in [
+        "set: host = 'x'",
+        "default: host = 'x'",
+        "unset: host",
+        "set: pw = 'x'",
+        "append: pw = 'x'",
+        "set: n = '1'\nappend: n = 'x'",
+        "append: list = ['x']",
+        "if: '1' < 'abc'\nsend: no\nend",
+        "set: x = pw",
+    ] {
+        let mut vars = variables.clone();
+        let (result, events) = run_script(source, &mut vars);
+        assert!(result.is_err(), "{source:?} should fail");
+        assert!(
+            events.iter().all(|e| !e.contains("classified")),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn default_does_not_evaluate_when_a_value_exists() {
+    let mut variables = Variables::default();
+    variables.insert("x", "kept");
+    // `missing` would be an error if the expression were evaluated.
+    let (result, _) = run_script("default: x = missing", &mut variables);
+    result.unwrap();
+    assert_eq!(variables.get_text("x"), Some("kept"));
+}
+
+#[tokio::test]
+async fn a_secret_can_still_be_sent_from_inside_a_branch() {
+    let script = parse("if: '1'\nsecret: pw ask\nsend: {{pw}}\nend").unwrap();
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(Some("classified"));
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(false);
+    let report = run(&script, &mut session, &hooks, &mut variables, &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(session.events, ["send:classified"]);
+    assert!(!format!("{report:?}").contains("classified"));
+}
+
+#[test]
+fn scope_script_renames_declared_names_everywhere() {
+    use std::collections::HashSet;
+
+    let script = parse(
+        "param: mode default=a\n\
+         set: copy = mode\n\
+         default: mode = 'x'\n\
+         if: mode == 'a' and other == '1'\n\
+         send: {{mode}} {{other}} {{mode|dflt}} \\{{mode}}\n\
+         else\n\
+         append: seen = '{{mode}}'\n\
+         end\n\
+         unset: mode\n\
+         expect: {{mode}}\n\
+         confirm: ok {{mode}}",
+    )
+    .unwrap();
+    let declared: HashSet<&str> = ["mode"].into_iter().collect();
+    let scoped = scope_script(&script, &declared, "s.");
+
+    let Step::Set { name, expr } = &scoped.steps[0] else {
+        panic!("expected set");
+    };
+    assert_eq!(name, "copy");
+    assert_eq!(expr, &Expr::Var("s.mode".into()));
+    let Step::Default { name, .. } = &scoped.steps[1] else {
+        panic!("expected default");
+    };
+    assert_eq!(name, "s.mode");
+    let Step::If { arms, otherwise } = &scoped.steps[2] else {
+        panic!("expected if");
+    };
+    assert_eq!(
+        arms[0].condition,
+        Expr::And(
+            Box::new(Expr::Cmp(
+                CmpOp::Eq,
+                Box::new(Expr::Var("s.mode".into())),
+                Box::new(Expr::Text("a".into())),
+            )),
+            Box::new(Expr::Cmp(
+                CmpOp::Eq,
+                Box::new(Expr::Var("other".into())),
+                Box::new(Expr::Text("1".into())),
+            )),
+        )
+    );
+    assert_eq!(
+        arms[0].body,
+        vec![Step::Send(
+            "{{s.mode}} {{other}} {{s.mode|dflt}} \\{{mode}}".into()
+        )]
+    );
+    assert_eq!(
+        otherwise.as_ref().unwrap(),
+        &vec![Step::Append {
+            name: "seen".into(),
+            expr: Expr::Text("{{s.mode}}".into()),
+        }]
+    );
+    assert_eq!(scoped.steps[3], Step::Unset("s.mode".into()));
+    assert_eq!(
+        scoped.steps[4],
+        Step::Expect {
+            pattern: ExpectPattern::Literal("{{s.mode}}".into()),
+            timeout: Duration::from_secs(10),
+            on_timeout: TimeoutPolicy::Abort,
+        }
+    );
+    assert_eq!(scoped.steps[5], Step::Confirm("ok {{s.mode}}".into()));
+    assert_eq!(scoped.params, script.params);
 }
