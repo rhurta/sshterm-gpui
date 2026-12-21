@@ -935,6 +935,250 @@ mod tests {
         );
     }
 
+    fn text(name: &str) -> ScriptVariable {
+        ScriptVariable::Text {
+            name: name.into(),
+            label: String::new(),
+            required: true,
+            default: String::new(),
+        }
+    }
+
+    fn secret(name: &str) -> ScriptVariable {
+        ScriptVariable::Secret {
+            name: name.into(),
+            label: String::new(),
+            required: true,
+        }
+    }
+
+    fn choice(name: &str, choices: &[&str], default: &str) -> ScriptVariable {
+        ScriptVariable::Choice {
+            name: name.into(),
+            label: String::new(),
+            required: false,
+            choices: choices.iter().map(|value| (*value).into()).collect(),
+            default: default.into(),
+        }
+    }
+
+    fn sample_variables() -> Vec<ScriptVariable> {
+        vec![
+            ScriptVariable::Text {
+                name: "HOST".into(),
+                label: "Host".into(),
+                required: true,
+                default: "db.example".into(),
+            },
+            secret("TOKEN"),
+            choice("REGION", &["east", "west"], "east"),
+        ]
+    }
+
+    #[test]
+    fn save_with_variables_rejects_invalid_declaration_names_and_options() {
+        let (mut data, _ops, net, script) = sample();
+        let before = data.clone();
+        let invalid_cases = [
+            vec![text("")],
+            vec![text("bad-name")],
+            vec![secret("bad name")],
+            vec![text("HOST"), text("host")],
+            vec![choice("REGION", &[], "")],
+            vec![choice("REGION", &["east", ""], "")],
+            vec![choice("REGION", &["east", "east"], "")],
+            vec![choice("REGION", &["east"], "west")],
+        ];
+
+        for variables in invalid_cases {
+            assert_eq!(
+                data.save_script_with_variables(
+                    Some(&script),
+                    Some(&net),
+                    "Check routes",
+                    "changed",
+                    false,
+                    99,
+                    Some(true),
+                    Some(variables),
+                ),
+                Err(ScriptError::InvalidVariable)
+            );
+        }
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn save_with_variables_replaces_and_preserves_declarations() {
+        let mut data = ScriptsData::default();
+        let initial = sample_variables();
+        let script = data
+            .save_script_with_variables(
+                None,
+                None,
+                "Configured",
+                "echo ${HOST}",
+                false,
+                10,
+                None,
+                Some(initial.clone()),
+            )
+            .unwrap();
+        assert_eq!(data.get(&script).unwrap().variables, initial);
+
+        // None preserves declarations on update by id.
+        data.save_script_with_variables(
+            Some(&script),
+            None,
+            "Configured",
+            "echo ${HOST} ${REGION}",
+            false,
+            11,
+            None,
+            None,
+        )
+        .unwrap();
+        let detail = data.get(&script).unwrap();
+        assert_eq!(detail.body, "echo ${HOST} ${REGION}");
+        assert_eq!(detail.variables, initial);
+
+        // Some replaces declarations on update by id.
+        let replacement = vec![text("ENV"), secret("PASSWORD")];
+        data.save_script_with_variables(
+            Some(&script),
+            None,
+            "Configured",
+            "echo ${ENV} ${PASSWORD}",
+            false,
+            12,
+            None,
+            Some(replacement.clone()),
+        )
+        .unwrap();
+        assert_eq!(data.get(&script).unwrap().variables, replacement);
+
+        // None preserves declarations when overwriting by name.
+        let overwritten = data
+            .save_script_with_variables(
+                None,
+                None,
+                "configured",
+                "echo overwrite",
+                true,
+                13,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(overwritten, script);
+        let detail = data.get(&script).unwrap();
+        assert_eq!(detail.body, "echo overwrite");
+        assert_eq!(detail.variables, replacement);
+
+        // Some replaces declarations when overwriting by name.
+        let overwrite_vars = vec![choice("MODE", &["fast", "safe"], "safe")];
+        data.save_script_with_variables(
+            None,
+            None,
+            "CONFIGURED",
+            "echo ${MODE}",
+            true,
+            14,
+            None,
+            Some(overwrite_vars.clone()),
+        )
+        .unwrap();
+        assert_eq!(data.get(&script).unwrap().variables, overwrite_vars);
+
+        // None creates new scripts without declarations.
+        let plain = data
+            .save_script_with_variables(None, None, "Plain", "echo hi", false, 15, None, None)
+            .unwrap();
+        assert!(data.get(&plain).unwrap().variables.is_empty());
+    }
+
+    #[test]
+    fn failed_variable_validation_is_atomic() {
+        let (mut data, _ops, net, script) = sample();
+        let configured = sample_variables();
+        data.save_script_with_variables(
+            Some(&script),
+            Some(&net),
+            "Check routes",
+            "echo ${HOST}",
+            false,
+            20,
+            Some(true),
+            Some(configured.clone()),
+        )
+        .unwrap();
+        let before = data.clone();
+
+        // Invalid declarations fail before renaming, moving, or changing metadata.
+        assert_eq!(
+            data.save_script_with_variables(
+                Some(&script),
+                None,
+                "Renamed",
+                "changed",
+                false,
+                99,
+                Some(false),
+                Some(vec![choice("REGION", &[], "")]),
+            ),
+            Err(ScriptError::InvalidVariable)
+        );
+        assert_eq!(data, before);
+
+        // Overwrite by name validates declarations before touching the existing script.
+        assert_eq!(
+            data.save_script_with_variables(
+                None,
+                Some(&net),
+                "check routes",
+                "changed",
+                true,
+                99,
+                Some(false),
+                Some(vec![text("bad-name")]),
+            ),
+            Err(ScriptError::InvalidVariable)
+        );
+        assert_eq!(data, before);
+
+        // Creation with invalid declarations adds nothing and consumes no id.
+        assert_eq!(
+            data.save_script_with_variables(
+                None,
+                None,
+                "New",
+                "body",
+                false,
+                1,
+                None,
+                Some(vec![secret("bad name")]),
+            ),
+            Err(ScriptError::InvalidVariable)
+        );
+        assert_eq!(data, before);
+
+        // Existing save validation still runs before variable replacement.
+        assert_eq!(
+            data.save_script_with_variables(
+                Some(&script),
+                Some(&net),
+                "",
+                "changed",
+                false,
+                99,
+                None,
+                Some(vec![text("ENV")]),
+            ),
+            Err(ScriptError::InvalidName)
+        );
+        assert_eq!(data, before);
+    }
+
     #[test]
     fn summaries_hide_bodies_and_json_roundtrips_with_defaults() {
         let (data, _ops, _net, _script) = sample();

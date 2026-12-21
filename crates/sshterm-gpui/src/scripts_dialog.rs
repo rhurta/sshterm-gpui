@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,8 +26,8 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled, WeakEntity, Window, div, px,
 };
-use sshterm_core::script_store::{self, SaveScript, ScriptsState};
-use sshterm_core::vault::scripts::ScriptDetail;
+use sshterm_core::script_store::{self, ScriptsLibrary, ScriptsState};
+use sshterm_core::vault::scripts::{ScriptDetail, ScriptVariable};
 use tokio::sync::oneshot;
 
 use crate::console::{ConsolePanel, LoadedScript};
@@ -57,6 +58,55 @@ enum Prompt {
     Overwrite(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VariableKind {
+    Text,
+    Choice,
+    Secret,
+}
+
+impl VariableKind {
+    fn label(self) -> String {
+        match self {
+            Self::Text => tr_or("scripts.variables.type.text", "Text"),
+            Self::Choice => tr_or("scripts.variables.type.choice", "Choice"),
+            Self::Secret => tr_or("scripts.variables.type.secret", "Secret"),
+        }
+    }
+}
+
+/// Translate a dialog label, falling back to English if the catalog does not
+/// define the key yet (the variable editor strings were added after the base
+/// catalog).
+fn tr_or(key: &str, fallback: &str) -> String {
+    let value = i18n::tr(key);
+    if value == key {
+        fallback.to_string()
+    } else {
+        value
+    }
+}
+
+/// Plain-text form of one variable declaration while it is being edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VariableDraft {
+    kind: VariableKind,
+    name: String,
+    label: String,
+    default: String,
+    choices: String,
+    required: bool,
+}
+
+struct VariableRow {
+    kind: Rc<Cell<VariableKind>>,
+    name: Entity<InputState>,
+    label: Entity<InputState>,
+    default: Entity<InputState>,
+    choices: Entity<InputState>,
+    required: Rc<Cell<bool>>,
+}
+
 struct State {
     mode: Mode,
     scripts: Arc<ScriptsState>,
@@ -79,6 +129,12 @@ struct State {
     /// The inline prompt has taken focus once; re-focusing on every keystroke
     /// would defeat typing.
     prompt_focused: Rc<Cell<bool>>,
+    /// Metadata declarations edited alongside the script body (never parsed
+    /// from the body itself).
+    variables: RefCell<Vec<VariableRow>>,
+    /// Declarations currently stored on the script this save targets, so an
+    /// untouched editor can ask the vault to preserve them (`None`).
+    original_variables: RefCell<Vec<ScriptVariable>>,
     message: RefCell<Option<(String, bool)>>,
 }
 
@@ -126,6 +182,188 @@ fn input(
     })
 }
 
+fn parse_choices(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|choice| choice.trim().to_string())
+        .filter(|choice| !choice.is_empty())
+        .collect()
+}
+
+fn format_choices(choices: &[String]) -> String {
+    choices.join(", ")
+}
+
+fn draft_from_variable(variable: &ScriptVariable) -> VariableDraft {
+    match variable {
+        ScriptVariable::Text {
+            name,
+            label,
+            required,
+            default,
+        } => VariableDraft {
+            kind: VariableKind::Text,
+            name: name.clone(),
+            label: label.clone(),
+            default: default.clone(),
+            choices: String::new(),
+            required: *required,
+        },
+        ScriptVariable::Choice {
+            name,
+            label,
+            required,
+            choices,
+            default,
+        } => VariableDraft {
+            kind: VariableKind::Choice,
+            name: name.clone(),
+            label: label.clone(),
+            default: default.clone(),
+            choices: format_choices(choices),
+            required: *required,
+        },
+        ScriptVariable::Secret {
+            name,
+            label,
+            required,
+        } => VariableDraft {
+            kind: VariableKind::Secret,
+            name: name.clone(),
+            label: label.clone(),
+            default: String::new(),
+            choices: String::new(),
+            required: *required,
+        },
+    }
+}
+
+fn draft_to_variable(draft: &VariableDraft) -> ScriptVariable {
+    let name = draft.name.trim().to_string();
+    let label = draft.label.trim().to_string();
+    match draft.kind {
+        VariableKind::Text => ScriptVariable::Text {
+            name,
+            label,
+            required: draft.required,
+            default: draft.default.clone(),
+        },
+        VariableKind::Choice => ScriptVariable::Choice {
+            name,
+            label,
+            required: draft.required,
+            choices: parse_choices(&draft.choices),
+            default: draft.default.trim().to_string(),
+        },
+        VariableKind::Secret => ScriptVariable::Secret {
+            name,
+            label,
+            required: draft.required,
+        },
+    }
+}
+
+/// Mirrors the vault validation so the dialog can report a bad declaration
+/// before attempting the save.
+fn valid_variables(variables: &[ScriptVariable]) -> bool {
+    let mut names = HashSet::new();
+    for variable in variables {
+        let (name, choices, default) = match variable {
+            ScriptVariable::Text { name, .. } | ScriptVariable::Secret { name, .. } => {
+                (name, None, None)
+            }
+            ScriptVariable::Choice {
+                name,
+                choices,
+                default,
+                ..
+            } => (name, Some(choices), Some(default)),
+        };
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if let Some(options) = choices {
+            let mut unique = HashSet::new();
+            if options.is_empty()
+                || options
+                    .iter()
+                    .any(|option| option.is_empty() || !unique.insert(option))
+                || default.is_some_and(|d| !d.is_empty() && !options.contains(d))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn variable_row(window: &mut Window, cx: &mut App, draft: &VariableDraft) -> VariableRow {
+    VariableRow {
+        kind: Rc::new(Cell::new(draft.kind)),
+        name: input(
+            window,
+            cx,
+            &tr_or("scripts.variables.name", "Name"),
+            draft.name.clone(),
+        ),
+        label: input(
+            window,
+            cx,
+            &tr_or("scripts.variables.label", "Label (optional)"),
+            draft.label.clone(),
+        ),
+        default: input(
+            window,
+            cx,
+            &tr_or("scripts.variables.default", "Default"),
+            draft.default.clone(),
+        ),
+        choices: input(
+            window,
+            cx,
+            &tr_or("scripts.variables.choices", "Choices (comma-separated)"),
+            draft.choices.clone(),
+        ),
+        required: Rc::new(Cell::new(draft.required)),
+    }
+}
+
+fn set_variable_rows(
+    state: &Rc<State>,
+    variables: &[ScriptVariable],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let rows = variables
+        .iter()
+        .map(draft_from_variable)
+        .map(|draft| variable_row(window, cx, &draft))
+        .collect();
+    *state.variables.borrow_mut() = rows;
+}
+
+fn row_draft(row: &VariableRow, cx: &App) -> VariableDraft {
+    VariableDraft {
+        kind: row.kind.get(),
+        name: row.name.read(cx).value().to_string(),
+        label: row.label.read(cx).value().to_string(),
+        default: row.default.read(cx).value().to_string(),
+        choices: row.choices.read(cx).value().to_string(),
+        required: row.required.get(),
+    }
+}
+
+fn collect_variables(state: &Rc<State>, cx: &App) -> Vec<ScriptVariable> {
+    state
+        .variables
+        .borrow()
+        .iter()
+        .map(|row| draft_to_variable(&row_draft(row, cx)))
+        .collect()
+}
+
 fn build(
     window: &mut Window,
     cx: &mut App,
@@ -142,10 +380,21 @@ fn build(
         Some(loaded) => loaded.name.clone(),
         None => scripts_tree::suggest_script_name(&body, scripts_tree::NAME_SUGGESTION_MAX),
     };
-    let favorite = loaded
+    let loaded_detail = loaded
         .as_ref()
-        .and_then(|loaded| script_store::get(&scripts, &loaded.id).ok())
-        .is_some_and(|detail| detail.favorite);
+        .and_then(|loaded| script_store::get(&scripts, &loaded.id).ok());
+    let favorite = loaded_detail.as_ref().is_some_and(|detail| detail.favorite);
+    let variable_rows = loaded_detail
+        .as_ref()
+        .map(|detail| detail.variables.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .map(draft_from_variable)
+        .map(|draft| variable_row(window, cx, &draft))
+        .collect();
+    let original_variables = loaded_detail
+        .map(|detail| detail.variables)
+        .unwrap_or_default();
     let state = Rc::new(State {
         mode,
         scripts,
@@ -177,6 +426,8 @@ fn build(
         expanded: RefCell::new(HashSet::new()),
         prompt: RefCell::new(Prompt::None),
         prompt_focused: Rc::new(Cell::new(false)),
+        variables: RefCell::new(variable_rows),
+        original_variables: RefCell::new(original_variables),
         message: RefCell::new(None),
     });
     if let Some(selected) = state.selected.borrow().clone() {
@@ -409,7 +660,8 @@ fn body_view(
                             refresh(&state, cx);
                         }
                     }),
-            );
+            )
+            .child(variables_view(state, cx));
     }
 
     let mut columns = h_flex()
@@ -435,6 +687,158 @@ fn body_view(
     }
 
     content.into_any_element()
+}
+
+fn variables_view(state: &Rc<State>, cx: &mut App) -> gpui_kit::AnyElement {
+    use gpui_kit::IntoElement as _;
+    let theme = cx.theme().clone();
+    let mut section = v_flex()
+        .gap_1()
+        .p_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::text::CONTROL))
+                        .text_color(theme.muted_foreground)
+                        .child(tr_or("scripts.variables.title", "Variables")),
+                )
+                .child(
+                    Button::new("scripts-variable-add")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .label(tr_or("scripts.variables.add", "Add variable"))
+                        .on_click({
+                            let state = state.clone();
+                            move |_, window, cx| {
+                                let draft = VariableDraft {
+                                    kind: VariableKind::Text,
+                                    name: String::new(),
+                                    label: String::new(),
+                                    default: String::new(),
+                                    choices: String::new(),
+                                    required: true,
+                                };
+                                let row = variable_row(window, cx, &draft);
+                                state.variables.borrow_mut().push(row);
+                                *state.message.borrow_mut() = None;
+                                refresh(&state, cx);
+                            }
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme::text::META))
+                .text_color(theme.muted_foreground)
+                .child(tr_or(
+                    "scripts.variables.hint",
+                    "Variables are metadata, separate from the script body. Use {{name}} in the body.",
+                )),
+        );
+
+    let rows = state.variables.borrow();
+    if rows.is_empty() {
+        section = section.child(
+            div()
+                .text_size(px(theme::text::META))
+                .text_color(theme.muted_foreground)
+                .child(tr_or("scripts.variables.empty", "No variables declared.")),
+        );
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let kind = row.kind.get();
+        let required = row.required.get();
+        let kind_state = state.clone();
+        let kind_cell = row.kind.clone();
+        let required_state = state.clone();
+        let required_cell = row.required.clone();
+        let remove_state = state.clone();
+
+        let mut fields = v_flex()
+            .gap_1()
+            .p_2()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("scripts-variable-kind", index))
+                            .small()
+                            .icon(IconName::ChevronDown)
+                            .label(kind.label())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for option in [
+                                    VariableKind::Text,
+                                    VariableKind::Choice,
+                                    VariableKind::Secret,
+                                ] {
+                                    let state = kind_state.clone();
+                                    let cell = kind_cell.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(option.label())
+                                            .checked(option == kind)
+                                            .on_click(move |_, _, cx| {
+                                                cell.set(option);
+                                                *state.message.borrow_mut() = None;
+                                                refresh(&state, cx);
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                    .child(div().flex_1().child(Input::new(&row.name).small()))
+                    .child(
+                        Checkbox::new(("scripts-variable-required", index))
+                            .label(tr_or("scripts.variables.required", "Required"))
+                            .checked(required)
+                            .on_click(move |checked, _, cx| {
+                                required_cell.set(*checked);
+                                *required_state.message.borrow_mut() = None;
+                                refresh(&required_state, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(("scripts-variable-remove", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip(tr_or("scripts.variables.remove", "Remove"))
+                            .accessibility_label(tr_or("scripts.variables.remove", "Remove"))
+                            .on_click(move |_, _, cx| {
+                                remove_state.variables.borrow_mut().remove(index);
+                                *remove_state.message.borrow_mut() = None;
+                                refresh(&remove_state, cx);
+                            }),
+                    ),
+            )
+            .child(Input::new(&row.label).small());
+
+        if kind != VariableKind::Secret {
+            fields = fields.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .when(kind == VariableKind::Choice, |this| {
+                        this.child(div().flex_1().child(Input::new(&row.choices).small()))
+                    }),
+            );
+        }
+        section = section.child(fields);
+    }
+    drop(rows);
+    section.into_any_element()
 }
 
 fn toolbar(state: &Rc<State>, prompt: &Prompt, ready: bool, cx: &mut App) -> impl IntoElement {
@@ -973,6 +1377,10 @@ fn explain(code: &str) -> String {
         "empty_password" => i18n::tr("scripts.error.empty_password"),
         "wrong_password" => i18n::tr("scripts.error.wrong_password"),
         "unlock_failed" => i18n::tr("scripts.error.unlock_failed"),
+        "invalid_variable" => tr_or(
+            "scripts.error.invalid_variable",
+            "Variable declarations are invalid: use unique ASCII names, and choice variables need at least one unique non-empty option with a default that is one of them (or empty).",
+        ),
         other => i18n::tr_with("scripts.error.other", "detail", other),
     }
 }
@@ -993,12 +1401,16 @@ fn select(state: &Rc<State>, id: &str, is_folder: bool, window: &mut Window, cx:
             expanded.insert(id.to_string());
         }
     } else if state.mode == Mode::Save {
-        // Like a file dialog: picking a script proposes its name.
+        // Like a file dialog: picking a script proposes its name and metadata.
         if let Ok(detail) = script_store::get(&state.scripts, id) {
             let name = detail.name.clone();
             state
                 .name
                 .update(cx, |input, cx| input.set_value(name, window, cx));
+            set_variable_rows(state, &detail.variables, window, cx);
+            if state.loaded.is_none() {
+                *state.original_variables.borrow_mut() = detail.variables;
+            }
         }
     }
     *state.selected.borrow_mut() = Some(id.to_string());
@@ -1088,6 +1500,54 @@ fn load_selected(state: &Rc<State>, window: &mut Window, cx: &mut App) -> bool {
     }
 }
 
+/// Saves through the vault's variable-aware API. Kept here (rather than
+/// `script_store::save`, which always preserves old declarations) because the
+/// scripts dialog is the only caller that needs to replace metadata.
+fn save_script_with_variables(
+    state: &ScriptsState,
+    id: Option<&str>,
+    folder_id: Option<&str>,
+    name: &str,
+    body: &str,
+    overwrite: bool,
+    favorite: Option<bool>,
+    variables: Option<Vec<ScriptVariable>>,
+) -> Result<String, String> {
+    fn library_error(library: &ScriptsLibrary) -> String {
+        match library {
+            ScriptsLibrary::Closed => "locked".into(),
+            ScriptsLibrary::NeedsPassword => "needs_password".into(),
+            ScriptsLibrary::Failed(code) => format!("failed:{code}"),
+            ScriptsLibrary::Ready { .. } => {
+                unreachable!("ready libraries are handled by the caller")
+            }
+        }
+    }
+    let mut library = state.0.lock().unwrap_or_else(|error| error.into_inner());
+    match &mut *library {
+        ScriptsLibrary::Ready { vault, .. } => {
+            let backup = vault.data.clone();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let result = vault
+                .data
+                .save_script_with_variables(
+                    id, folder_id, name, body, overwrite, now, favorite, variables,
+                )
+                .map_err(|error| error.code().to_string());
+            let id = result?;
+            if let Err(error) = vault.save() {
+                vault.data = backup;
+                return Err(error.code().to_string());
+            }
+            Ok(id)
+        }
+        other => Err(library_error(other)),
+    }
+}
+
 fn save(state: &Rc<State>, as_new: bool, overwrite: bool, cx: &mut App) -> bool {
     let tree = script_store::tree(&state.scripts).unwrap_or_default();
     let typed = state.name.read(cx).value().trim().to_string();
@@ -1106,21 +1566,43 @@ fn save(state: &Rc<State>, as_new: bool, overwrite: bool, cx: &mut App) -> bool 
         refresh(state, cx);
         return false;
     }
+    let variables = collect_variables(state, cx);
+    if !valid_variables(&variables) {
+        *state.message.borrow_mut() = Some((
+            tr_or(
+                "scripts.error.invalid_variable",
+                "Variable declarations are invalid: use unique ASCII names, and choice variables need at least one unique non-empty option with a default that is one of them (or empty).",
+            ),
+            true,
+        ));
+        refresh(state, cx);
+        return false;
+    }
     let folder_id = scripts_tree::target_folder_id(&tree, state.selected.borrow().as_deref());
     let id = if as_new {
         None
     } else {
         state.loaded.as_ref().map(|loaded| loaded.id.clone())
     };
-    let request = SaveScript {
-        id,
-        folder_id: folder_id.clone(),
-        name: name.clone(),
-        body: state.body.clone(),
-        overwrite,
-        favorite: Some(state.favorite.get()),
+    let variables_unchanged = variables == *state.original_variables.borrow();
+    // Updating an existing script (or replacing one on overwrite) without
+    // touching the Variables section keeps whatever declarations are stored;
+    // a brand-new script receives the edited list explicitly.
+    let variables = if (id.is_some() || overwrite) && variables_unchanged {
+        None
+    } else {
+        Some(variables)
     };
-    match script_store::save(&state.scripts, request) {
+    match save_script_with_variables(
+        &state.scripts,
+        id.as_deref(),
+        folder_id.as_deref(),
+        &name,
+        &state.body,
+        overwrite,
+        Some(state.favorite.get()),
+        variables,
+    ) {
         Ok(id) => {
             // Saving links the console draft to the stored script, so a later
             // Save updates it instead of creating another copy.
@@ -1169,5 +1651,239 @@ fn notify_console(state: &Rc<State>, cx: &mut App) {
             console.refresh_favorites(cx);
             cx.notify();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn draft(kind: VariableKind, name: &str) -> VariableDraft {
+        VariableDraft {
+            kind,
+            name: name.to_string(),
+            label: String::new(),
+            default: String::new(),
+            choices: String::new(),
+            required: true,
+        }
+    }
+
+    #[test]
+    fn variable_drafts_round_trip_all_kinds() {
+        let variables = vec![
+            ScriptVariable::Text {
+                name: "HOST".into(),
+                label: "Target host".into(),
+                required: true,
+                default: "example.test".into(),
+            },
+            ScriptVariable::Choice {
+                name: "ENV".into(),
+                label: "Environment".into(),
+                required: false,
+                choices: vec!["prod".into(), "staging".into()],
+                default: "staging".into(),
+            },
+            ScriptVariable::Secret {
+                name: "TOKEN".into(),
+                label: "API token".into(),
+                required: true,
+            },
+        ];
+        let drafts: Vec<VariableDraft> = variables.iter().map(draft_from_variable).collect();
+        let rebuilt: Vec<ScriptVariable> = drafts.iter().map(draft_to_variable).collect();
+        assert_eq!(rebuilt, variables);
+        assert!(valid_variables(&rebuilt));
+        assert_eq!(drafts[1].choices, "prod, staging");
+    }
+
+    #[test]
+    fn choices_are_trimmed_and_blank_entries_are_ignored() {
+        assert_eq!(
+            parse_choices(" one, two ,, three, "),
+            vec!["one".to_string(), "two".to_string(), "three".to_string()]
+        );
+        assert!(parse_choices(" , ").is_empty());
+    }
+
+    #[test]
+    fn secret_variables_ignore_default_and_choices_fields() {
+        let mut secret = draft(VariableKind::Secret, "TOKEN");
+        secret.default = "ignored".into();
+        secret.choices = "a, b".into();
+        secret.required = false;
+        assert_eq!(
+            draft_to_variable(&secret),
+            ScriptVariable::Secret {
+                name: "TOKEN".into(),
+                label: String::new(),
+                required: false,
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_declarations_are_rejected() {
+        let cases = [
+            // Empty and malformed names.
+            vec![draft(VariableKind::Text, "")],
+            vec![draft(VariableKind::Text, "bad-name")],
+            vec![draft(VariableKind::Text, "bad name")],
+            // Duplicate names are compared case-insensitively.
+            vec![
+                draft(VariableKind::Text, "HOST"),
+                draft(VariableKind::Secret, "host"),
+            ],
+            // Choice variables need options and a default among them.
+            vec![{
+                let mut row = draft(VariableKind::Choice, "ENV");
+                row.choices = String::new();
+                row
+            }],
+            vec![{
+                let mut row = draft(VariableKind::Choice, "ENV");
+                row.choices = "prod, prod".into();
+                row
+            }],
+            vec![{
+                let mut row = draft(VariableKind::Choice, "ENV");
+                row.choices = "prod, staging".into();
+                row.default = "dev".into();
+                row
+            }],
+        ];
+        for drafts in cases {
+            let variables: Vec<ScriptVariable> = drafts.iter().map(draft_to_variable).collect();
+            assert!(!valid_variables(&variables), "expected invalid: {drafts:?}");
+        }
+
+        let mut valid = draft(VariableKind::Choice, "ENV");
+        valid.choices = "prod, staging".into();
+        valid.default = "prod".into();
+        assert!(valid_variables(&[draft_to_variable(&valid)]));
+    }
+
+    #[test]
+    fn save_round_trips_metadata_and_preserves_it_on_update() {
+        let path = std::env::temp_dir().join(format!(
+            "sshterm-scripts-dialog-{}-{}.vault",
+            std::process::id(),
+            sshterm_core::vault::scripts::new_id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let vault = sshterm_core::vault::ScriptsVault::create(&path, "test-password").unwrap();
+        let state = ScriptsState(Mutex::new(ScriptsLibrary::Ready {
+            vault: Box::new(vault),
+            with_master: false,
+        }));
+        let drafts = vec![
+            VariableDraft {
+                kind: VariableKind::Text,
+                name: "HOST".into(),
+                label: String::new(),
+                default: "example.test".into(),
+                choices: String::new(),
+                required: true,
+            },
+            VariableDraft {
+                kind: VariableKind::Choice,
+                name: "ENV".into(),
+                label: String::new(),
+                default: "prod".into(),
+                choices: "prod, staging".into(),
+                required: false,
+            },
+            VariableDraft {
+                kind: VariableKind::Secret,
+                name: "TOKEN".into(),
+                label: String::new(),
+                default: String::new(),
+                choices: String::new(),
+                required: true,
+            },
+        ];
+        let variables: Vec<ScriptVariable> = drafts.iter().map(draft_to_variable).collect();
+        let id = save_script_with_variables(
+            &state,
+            None,
+            None,
+            "Deploy",
+            "send: echo {{HOST}}",
+            false,
+            Some(true),
+            Some(variables.clone()),
+        )
+        .unwrap();
+        let detail = script_store::get(&state, &id).unwrap();
+        assert_eq!(detail.body, "send: echo {{HOST}}");
+        assert_eq!(detail.variables, variables);
+        assert!(detail.favorite);
+
+        // Updating the body through the same path with `None` preserves metadata.
+        save_script_with_variables(
+            &state,
+            Some(&id),
+            None,
+            "Deploy",
+            "send: echo updated",
+            false,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let detail = script_store::get(&state, &id).unwrap();
+        assert_eq!(detail.body, "send: echo updated");
+        assert_eq!(detail.variables, variables);
+
+        // Passing the same edited metadata explicitly is idempotent.
+        save_script_with_variables(
+            &state,
+            Some(&id),
+            None,
+            "Deploy",
+            "send: echo updated",
+            false,
+            Some(true),
+            Some(variables.clone()),
+        )
+        .unwrap();
+        let detail = script_store::get(&state, &id).unwrap();
+        assert_eq!(detail.body, "send: echo updated");
+        assert_eq!(detail.variables, variables);
+
+        // Invalid metadata is reported by the vault as invalid_variable.
+        let invalid = vec![draft_to_variable(&draft(VariableKind::Text, "bad-name"))];
+        assert_eq!(
+            save_script_with_variables(
+                &state,
+                Some(&id),
+                None,
+                "Deploy",
+                "send: echo updated",
+                false,
+                Some(true),
+                Some(invalid),
+            ),
+            Err("invalid_variable".to_string())
+        );
+        assert_eq!(script_store::get(&state, &id).unwrap().variables, variables);
+
+        // Saving an empty list clears declarations.
+        save_script_with_variables(
+            &state,
+            Some(&id),
+            None,
+            "Deploy",
+            "send: echo updated",
+            false,
+            Some(true),
+            Some(Vec::new()),
+        )
+        .unwrap();
+        assert!(script_store::get(&state, &id).unwrap().variables.is_empty());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

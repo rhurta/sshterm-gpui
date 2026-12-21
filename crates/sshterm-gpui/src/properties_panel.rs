@@ -28,6 +28,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px,
 };
+use sshterm_core::script_store::ScriptsState;
 use sshterm_core::store;
 use sshterm_core::vault::{
     Auth, Colors, Connection, SftpOptions, TreeNode, Tunnel, Vault, VaultData,
@@ -277,6 +278,7 @@ impl Fields {
 /// The properties pane view.
 pub struct PropertiesPanel {
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
     rt: Handle,
     /// Window that owns the pane, so a vault refresh that arrives without one
@@ -307,12 +309,14 @@ impl PropertiesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
         vault: Arc<VaultState>,
+        scripts: Arc<ScriptsState>,
         workspace: WeakEntity<Workspace>,
         rt: Handle,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr("props.search")));
         let mut this = Self {
             vault,
+            scripts,
             workspace,
             rt,
             window: Some(window.window_handle()),
@@ -1353,6 +1357,7 @@ impl Render for PropertiesPanel {
         if let Some(Snapshot::Connection(view)) = &self.snapshot {
             let id = view.id.clone();
             let vault = Arc::clone(&self.vault);
+            let scripts = Arc::clone(&self.scripts);
             let workspace = self.workspace.clone();
             header = header.child(
                 Button::new("properties-edit")
@@ -1366,6 +1371,7 @@ impl Render for PropertiesPanel {
                             window,
                             cx,
                             vault.clone(),
+                            scripts.clone(),
                             workspace.clone(),
                             id.clone(),
                         );

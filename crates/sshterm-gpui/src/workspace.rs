@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 use sshterm_core::config::{self, AppBehaviorSettings, AppTheme, Config, WindowBackdrop};
 use sshterm_core::logger::{DebugEvent, append_debug_event};
+use sshterm_core::runner::RunReport;
 use sshterm_core::script_store::{ScriptsLibrary, ScriptsState};
 use sshterm_core::session::{self, SessionManager};
 use sshterm_core::sftp::{self, SftpManager};
@@ -57,7 +58,11 @@ use crate::properties_panel::PropertiesPanel;
 use crate::settings_dialog;
 use crate::sftp_panel::SftpPanel;
 use crate::terminal_panel::{EmptyPanel, TerminalPanel};
-use crate::terminal_session::{SessionIo, pump};
+use crate::terminal_session::{
+    ManualScriptHooks, ManualScriptRuntime, POST_LOGIN_READINESS_TIMEOUT, PostLoginConfig,
+    PostLoginHooks, PostLoginRuntime, SessionIo, ViewNotices, load_manual_script,
+    load_post_login_scripts, pump_with_output,
+};
 use crate::theme::{self, terminal_theme};
 use crate::tunnel_manager;
 use crate::window_geometry;
@@ -187,6 +192,10 @@ pub struct Workspace {
     palette_connection_ids: Vec<String>,
     panels: Vec<WeakEntity<TerminalPanel>>,
     sftp_panels: Vec<WeakEntity<SftpPanel>>,
+    /// Ordered-write handles for live terminal sessions, keyed by session id.
+    /// Used by the console's manual PD5 script runner; entries are pruned when
+    /// their panel goes away.
+    live_sessions: std::collections::HashMap<String, Arc<SessionIo>>,
     empty_panel: Option<Entity<EmptyPanel>>,
     active_panel: Option<WeakEntity<TerminalPanel>>,
     layout_pending: bool,
@@ -196,6 +205,21 @@ pub struct Workspace {
     /// Debounced write of the last window size/position.
     geometry_save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A started manual PD5 script run against one live session.
+///
+/// The workspace writes through the target session's ordered input queue and
+/// attaches an independent output tap, so the script observes real terminal
+/// output without changing Send or consuming bytes shown in the terminal.
+/// `result` yields the runner's report or a displayable error after the target
+/// terminal's error slot has been updated.
+pub struct ManualScriptRun {
+    pub script_id: String,
+    pub script_name: String,
+    pub session_id: String,
+    pub session_name: String,
+    pub result: oneshot::Receiver<Result<RunReport, String>>,
 }
 
 /// Which resources a lock must release, derived from the saved preferences.
@@ -580,6 +604,7 @@ impl Workspace {
             palette_connection_ids: Vec::new(),
             panels: Vec::new(),
             sftp_panels: Vec::new(),
+            live_sessions: std::collections::HashMap::new(),
             empty_panel: None,
             active_panel: None,
             layout_pending: false,
@@ -1091,7 +1116,13 @@ impl Workspace {
 
     pub fn open_connection_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
-        connection_dialog::open(window, cx, Arc::clone(&self.vault), weak);
+        connection_dialog::open(
+            window,
+            cx,
+            Arc::clone(&self.vault),
+            Arc::clone(&self.scripts),
+            weak,
+        );
     }
 
     /// Header action: create a folder under the current selection (or root).
@@ -1620,6 +1651,74 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Start one saved PD5 script against exactly one live session selected by
+    /// its stable session id. The script body is never sent to the shell as
+    /// text: `send`/`send_raw` steps go through the runner and the session's
+    /// ordered input queue, while `expect` steps observe an independent tap of
+    /// real session output. The returned receiver resolves with the runner
+    /// report or a visible error; the target terminal shows failures too.
+    pub fn start_manual_script(
+        &mut self,
+        script_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<ManualScriptRun, String> {
+        if self.locking || self.lock_screen.is_some() {
+            return Err("the vault is locked".to_string());
+        }
+        let panel = self
+            .panels
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .find(|panel| panel.read(cx).session_id() == Some(session_id))
+            .ok_or_else(|| format!("target session is not open: {session_id}"))?;
+        if !panel.read(cx).is_connected() {
+            return Err("target session is not connected".to_string());
+        }
+        let session_name = panel
+            .read(cx)
+            .console_snapshot()
+            .map(|session| session.name)
+            .unwrap_or_else(|| session_id.to_string());
+        let io = self
+            .live_sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "target session has no script channel".to_string())?;
+        let loaded = load_manual_script(&self.scripts, script_id)?;
+        let script_name = loaded.script_name().to_string();
+        let view = panel.read(cx).view().clone();
+        let weak_view = view.downgrade();
+
+        let mut runtime = ManualScriptRuntime::new(io);
+        let (run_tx, run_rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let result = runtime.run(&loaded, &ManualScriptHooks).await;
+            let _ = run_tx.send(result);
+        });
+        let (result_tx, result_rx) = oneshot::channel();
+        cx.spawn(async move |_, cx| {
+            let result = match run_rx.await {
+                Ok(result) => result,
+                Err(_) => Err("script run was cancelled".to_string()),
+            };
+            if let Err(message) = &result {
+                let message = message.clone();
+                let _ = weak_view.update(cx, |view, cx| view.set_error(Some(message), cx));
+            }
+            let _ = result_tx.send(result);
+        })
+        .detach();
+
+        Ok(ManualScriptRun {
+            script_id: script_id.to_string(),
+            script_name,
+            session_id: session_id.to_string(),
+            session_name,
+            result: result_rx,
+        })
+    }
+
     pub fn active_session_id(&self, cx: &App) -> Option<String> {
         self.active_panel
             .as_ref()
@@ -1728,6 +1827,7 @@ impl Workspace {
                 window,
                 cx,
                 Arc::clone(&self.vault),
+                Arc::clone(&self.scripts),
                 workspace.clone(),
                 self.rt.clone(),
                 self.config.workspace_panels.expanded_folders.clone(),
@@ -1739,6 +1839,7 @@ impl Workspace {
                 window,
                 cx,
                 Arc::clone(&self.vault),
+                Arc::clone(&self.scripts),
                 workspace.clone(),
                 self.rt.clone(),
             )
@@ -1947,6 +2048,7 @@ impl Workspace {
             connection_id,
             highlight_sets,
             jump_names,
+            post_login_fields,
         ): (
             SharedString,
             bool,
@@ -1955,6 +2057,7 @@ impl Workspace {
             Option<String>,
             Vec<String>,
             Vec<String>,
+            (bool, String, String),
         ) = match &request {
             OpenRequest::Connection(id) => {
                 let guard = vault_service::lock_state(&self.vault);
@@ -1979,6 +2082,11 @@ impl Workspace {
                         Some(id.clone()),
                         sets,
                         jumps,
+                        (
+                            conn.post_login_enabled,
+                            conn.post_login_script.clone(),
+                            conn.post_login_expect.clone(),
+                        ),
                     ),
                     None => (
                         "SSH".to_string().into(),
@@ -1988,6 +2096,7 @@ impl Workspace {
                         Some(id.clone()),
                         sets,
                         jumps,
+                        (false, String::new(), String::new()),
                     ),
                 }
             }
@@ -1999,6 +2108,7 @@ impl Workspace {
                 None,
                 Vec::new(),
                 Vec::new(),
+                (false, String::new(), String::new()),
             ),
             OpenRequest::WslDistro(distro) => (
                 format!("WSL · {distro}").into(),
@@ -2008,6 +2118,7 @@ impl Workspace {
                 None,
                 Vec::new(),
                 Vec::new(),
+                (false, String::new(), String::new()),
             ),
         };
         if let OpenRequest::Connection(id) = &request {
@@ -2126,7 +2237,7 @@ impl Workspace {
         });
 
         self.apply_active(Some(panel.downgrade()), cx);
-        self.start_open(panel, request, cx);
+        self.start_open(panel, request, post_login_fields, cx);
         self.sync_tree_selection(cx);
     }
 
@@ -2280,10 +2391,12 @@ impl Workspace {
         &mut self,
         panel: Entity<TerminalPanel>,
         request: OpenRequest,
+        post_login_fields: (bool, String, String),
         cx: &mut Context<Self>,
     ) {
         let remote_session = matches!(&request, OpenRequest::Connection(_));
         let sessions = Arc::clone(&self.sessions);
+        let scripts_state = Arc::clone(&self.scripts);
         let rt = self.rt.clone();
         let (tx, rx) = oneshot::channel();
         match request {
@@ -2330,6 +2443,7 @@ impl Workspace {
         }
 
         let weak_panel = panel.downgrade();
+        let weak_workspace = cx.entity().downgrade();
         let sessions = Arc::clone(&self.sessions);
         let rt = self.rt.clone();
         cx.spawn(async move |_, cx| {
@@ -2349,19 +2463,96 @@ impl Workspace {
                 match result {
                     Ok((id, session_rx)) => {
                         let view = panel.read(cx).view().clone();
+                        let weak_view = view.downgrade();
                         let sink = view.read(cx).output_sink();
+                        let notices = ViewNotices::new();
                         let io = Arc::new(SessionIo::new(
                             Arc::clone(&sessions),
                             id.clone(),
                             rt.clone(),
                             remote_session,
                         ));
+                        let output = io.output();
+                        let _ = weak_workspace.update(cx, |workspace, _| {
+                            workspace.live_sessions.insert(id.clone(), Arc::clone(&io));
+                        });
                         let write_errors = Arc::clone(&io);
                         panel.update(cx, |panel, cx| {
-                            panel.set_session(id, io, cx);
+                            panel.set_session(id, io.clone(), cx);
                         });
-                        pump(view.downgrade(), session_rx, sink, &rt, cx);
-                        write_errors.watch_write_errors(view.downgrade(), cx);
+
+                        // Post-login automation is prepared once for this
+                        // initial connection only; reconnects never reach here.
+                        let mut post_login = None;
+                        if remote_session {
+                            let (enabled, script_id, expect) = post_login_fields;
+                            match PostLoginConfig::from_fields(enabled, script_id, expect) {
+                                Ok(Some(config)) => {
+                                    match load_post_login_scripts(&scripts_state, &config.script_id)
+                                    {
+                                        Ok(scripts) => {
+                                            let runtime = PostLoginRuntime::new_initial_connect(
+                                                Arc::clone(&io),
+                                                config,
+                                            );
+                                            let tap = runtime.output_tap();
+                                            post_login = Some((runtime, scripts, tap));
+                                        }
+                                        Err(message) => {
+                                            notices.set_sticky(&weak_view, message, cx);
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(message) => {
+                                    notices.set_sticky(&weak_view, message, cx);
+                                }
+                            }
+                        }
+
+                        if let Some((mut runtime, scripts, _tap)) = post_login {
+                            pump_with_output(
+                                weak_view.clone(),
+                                session_rx,
+                                sink,
+                                &rt,
+                                cx,
+                                output,
+                                notices.clone(),
+                            );
+                            let (done_tx, done_rx) = oneshot::channel();
+                            rt.spawn(async move {
+                                let result = runtime
+                                    .run_initial_connect(
+                                        &scripts,
+                                        &PostLoginHooks,
+                                        POST_LOGIN_READINESS_TIMEOUT,
+                                    )
+                                    .await;
+                                let _ = done_tx.send(result);
+                            });
+                            let done_notices = notices.clone();
+                            cx.spawn(async move |cx| {
+                                if let Ok(Err(message)) = done_rx.await {
+                                    done_notices.mark_sticky(&message);
+                                    let _ = weak_view.update(cx, |view, cx| {
+                                        view.set_error(Some(message), cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                        } else {
+                            pump_with_output(
+                                weak_view,
+                                session_rx,
+                                sink,
+                                &rt,
+                                cx,
+                                output,
+                                notices.clone(),
+                            );
+                        }
+                        write_errors.watch_write_errors(view.downgrade(), notices, cx);
                     }
                     Err(message) => {
                         panel.update(cx, |panel, cx| panel.set_error(message, cx));
@@ -2626,6 +2817,17 @@ impl Workspace {
         }
     }
 
+    /// Drop ordered-write handles for sessions whose terminal panel is gone.
+    fn prune_live_sessions(&mut self, cx: &App) {
+        let live: std::collections::HashSet<String> = self
+            .panels
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .filter_map(|panel| panel.read(cx).session_id().map(str::to_owned))
+            .collect();
+        self.live_sessions.retain(|id, _| live.contains(id));
+    }
+
     /// Remove terminal and SFTP panels by id in one pass. Dropping a panel
     /// closes its session; the Welcome pane is not closable and stays.
     fn remove_panels(&mut self, ids: &[PanelId], window: &mut Window, cx: &mut Context<Self>) {
@@ -2656,6 +2858,7 @@ impl Workspace {
         }
         self.panels.retain(|panel| panel.upgrade().is_some());
         self.sftp_panels.retain(|panel| panel.upgrade().is_some());
+        self.prune_live_sessions(cx);
         if self
             .active_panel
             .as_ref()
@@ -2907,6 +3110,7 @@ impl Workspace {
     fn drain_closes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panels.retain(|panel| panel.upgrade().is_some());
         self.sftp_panels.retain(|panel| panel.upgrade().is_some());
+        self.prune_live_sessions(cx);
         if self.pending_closes.is_empty() {
             return;
         }

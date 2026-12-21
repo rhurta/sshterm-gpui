@@ -22,6 +22,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px,
 };
 use sshterm_core::config::RecentConnection;
+use sshterm_core::script_store::ScriptsState;
 use sshterm_core::store::{self, tree::SearchHit};
 use sshterm_core::vault::{Connection, TreeNode};
 use sshterm_core::vault_service::{self, VaultState};
@@ -103,6 +104,7 @@ fn parse_hex(color: &str) -> Option<Hsla> {
 
 pub struct ConnectionTree {
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
     rt: tokio::runtime::Handle,
     search: Entity<InputState>,
@@ -130,6 +132,7 @@ impl ConnectionTree {
         window: &mut Window,
         cx: &mut Context<Self>,
         vault: Arc<VaultState>,
+        scripts: Arc<ScriptsState>,
         workspace: WeakEntity<Workspace>,
         rt: tokio::runtime::Handle,
         expanded: BTreeMap<String, bool>,
@@ -139,6 +142,7 @@ impl ConnectionTree {
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let mut this = Self {
             vault,
+            scripts,
             workspace,
             rt,
             search,
@@ -1013,6 +1017,7 @@ impl Render for ConnectionTree {
         let workspace = self.workspace.clone();
         let menu_workspace = self.workspace.clone();
         let menu_vault = Arc::clone(&self.vault);
+        let menu_scripts = Arc::clone(&self.scripts);
         let drop_vault = Arc::clone(&self.vault);
         let root_vault = Arc::clone(&self.vault);
         let root_workspace = self.workspace.clone();
@@ -1553,6 +1558,7 @@ impl Render for ConnectionTree {
                             let is_folder = menu_meta.get(&id).is_some_and(|row| row.folder);
                             let workspace = menu_workspace.clone();
                             let vault = Arc::clone(&menu_vault);
+                            let scripts = Arc::clone(&menu_scripts);
                             let mut menu = menu;
                             if id == RECENTS_ID {
                                 return menu.item(
@@ -1590,6 +1596,7 @@ impl Render for ConnectionTree {
                                 let edit_id = id.clone();
                                 let edit_workspace = workspace.clone();
                                 let edit_vault = Arc::clone(&vault);
+                                let edit_scripts = Arc::clone(&scripts);
                                 let sftp_id = id.clone();
                                 let sftp_workspace = workspace.clone();
                                 menu = menu.item(PopupMenuItem::new(i18n::tr("tree.open_sftp")).on_click(
@@ -1606,6 +1613,7 @@ impl Render for ConnectionTree {
                                             window,
                                             cx,
                                             Arc::clone(&edit_vault),
+                                            edit_scripts.clone(),
                                             edit_workspace.clone(),
                                             edit_id.clone(),
                                         );
@@ -1637,12 +1645,14 @@ impl Render for ConnectionTree {
                             };
                             let conn_workspace = workspace.clone();
                             let conn_vault = Arc::clone(&vault);
+                            let conn_scripts = Arc::clone(&scripts);
                             menu = menu.item(PopupMenuItem::new(i18n::tr("tree.new_connection_menu")).on_click(
                                 move |_, window, cx| {
                                     connection_dialog::open_in_folder(
                                         window,
                                         cx,
                                         Arc::clone(&conn_vault),
+                                        conn_scripts.clone(),
                                         conn_workspace.clone(),
                                         new_conn_parent.clone(),
                                     );

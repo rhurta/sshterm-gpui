@@ -25,6 +25,8 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div,
     px,
 };
+use sshterm_core::script_store::{self, ScriptsState};
+use sshterm_core::vault::scripts::ScriptSummary;
 use sshterm_core::vault::{Auth, Colors, Connection, SftpOptions, Tunnel};
 use sshterm_core::vault_service::{self, VaultState};
 use sshterm_core::{paths, store};
@@ -134,7 +136,7 @@ pub(crate) fn next_auth(
     }
 }
 
-const SECTIONS: [&str; 8] = [
+const SECTIONS: [&str; 9] = [
     "editor.section.general",
     "editor.section.auth",
     "editor.section.advanced",
@@ -143,6 +145,7 @@ const SECTIONS: [&str; 8] = [
     "editor.section.sftp",
     "editor.section.highlight",
     "editor.section.colors",
+    "editor.section.post_login",
 ];
 
 struct JumpRow {
@@ -168,6 +171,88 @@ impl SearchableListItem for JumpCandidate {
     fn value(&self) -> &Self::Value {
         &self.id
     }
+}
+
+/// A PD5 script offered by the post-login picker. The value is the stable
+/// script id saved on the connection; the title is only its display name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScriptCandidate {
+    id: String,
+    name: String,
+}
+
+impl SearchableListItem for ScriptCandidate {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.name.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+fn collect_script_candidates(nodes: &[ScriptSummary], out: &mut Vec<ScriptCandidate>) {
+    for node in nodes {
+        match node {
+            ScriptSummary::Folder { children, .. } => collect_script_candidates(children, out),
+            ScriptSummary::Script { id, name, .. } => out.push(ScriptCandidate {
+                id: id.clone(),
+                name: name.clone(),
+            }),
+        }
+    }
+}
+
+/// Builds picker candidates from the scripts tree. A previously saved id that
+/// is no longer present stays listed so editing another field cannot silently
+/// drop it; runtime resolution will report the missing script.
+fn script_candidates_from_tree(
+    nodes: &[ScriptSummary],
+    selected_id: &str,
+    none_label: String,
+) -> Vec<ScriptCandidate> {
+    let mut out = vec![ScriptCandidate {
+        id: String::new(),
+        name: none_label,
+    }];
+    collect_script_candidates(nodes, &mut out);
+    let selected_id = selected_id.trim();
+    if !selected_id.is_empty() && !out.iter().any(|item| item.id == selected_id) {
+        out.insert(
+            1,
+            ScriptCandidate {
+                id: selected_id.to_string(),
+                name: format!("{selected_id} (missing)"),
+            },
+        );
+    }
+    out
+}
+
+fn script_candidates(state: &ScriptsState, selected_id: &str) -> Vec<ScriptCandidate> {
+    let tree = script_store::tree(state).unwrap_or_default();
+    script_candidates_from_tree(
+        &tree,
+        selected_id,
+        i18n::tr("editor.post_login_none").to_string(),
+    )
+}
+
+/// Validates the post-login fields for saving. Disabled connections keep stale
+/// values untouched; enabled ones need a selected script and expect text.
+fn validate_post_login(enabled: bool, script_id: &str, expect: &str) -> Result<(), &'static str> {
+    if !enabled {
+        return Ok(());
+    }
+    if script_id.trim().is_empty() {
+        return Err("editor.error.post_login_script");
+    }
+    if expect.trim().is_empty() {
+        return Err("editor.error.post_login_expect");
+    }
+    Ok(())
 }
 
 /// The connections that are not jump hosts yet, in tree order.
@@ -213,6 +298,10 @@ struct Editor {
     password: Entity<InputState>,
     key_path: Entity<InputState>,
     keepalive: Entity<InputState>,
+    post_login_script: Rc<RefCell<String>>,
+    post_login_picker: Entity<ComboboxState<SearchableVec<ScriptCandidate>>>,
+    post_login_expect: Entity<InputState>,
+    post_login_enabled: Rc<Cell<bool>>,
     fg: Entity<InputState>,
     bg: Entity<InputState>,
     sftp_port: Entity<InputState>,
@@ -247,29 +336,32 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
 ) {
-    open_in_folder(window, cx, vault, workspace, None);
+    open_in_folder(window, cx, vault, scripts, workspace, None);
 }
 
 pub fn open_in_folder(
     window: &mut Window,
     cx: &mut App,
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
     parent: Option<String>,
 ) {
-    build_dialog(window, cx, vault, workspace, None, parent);
+    build_dialog(window, cx, vault, scripts, workspace, None, parent);
 }
 
 pub fn edit(
     window: &mut Window,
     cx: &mut App,
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
     id: String,
 ) {
-    build_dialog(window, cx, vault, workspace, Some(id), None);
+    build_dialog(window, cx, vault, scripts, workspace, Some(id), None);
 }
 
 fn input(
@@ -289,6 +381,7 @@ fn build_dialog(
     window: &mut Window,
     cx: &mut App,
     vault: Arc<VaultState>,
+    scripts: Arc<ScriptsState>,
     workspace: WeakEntity<Workspace>,
     editing_id: Option<String>,
     parent: Option<String>,
@@ -361,6 +454,21 @@ fn build_dialog(
         )
         .searchable(true)
     });
+    let saved_post_login_script = existing
+        .as_ref()
+        .map(|c| c.post_login_script.clone())
+        .unwrap_or_default();
+    let candidates = script_candidates(&scripts, &saved_post_login_script);
+    let selected_index = candidates
+        .iter()
+        .position(|item| item.id == saved_post_login_script)
+        .map(IndexPath::new)
+        .into_iter()
+        .collect();
+    let post_login_picker = cx.new(|cx| {
+        ComboboxState::new(SearchableVec::new(candidates), selected_index, window, cx)
+            .searchable(true)
+    });
     let secret_default = match saved_auth {
         AuthKind::Password => saved_password.clone(),
         AuthKind::Key => saved_passphrase.clone(),
@@ -429,6 +537,20 @@ fn build_dialog(
                 .map(|c| c.keepalive_secs.to_string())
                 .unwrap_or_else(|| "30".into()),
         ),
+        post_login_script: Rc::new(RefCell::new(saved_post_login_script)),
+        post_login_picker,
+        post_login_expect: input(
+            window,
+            cx,
+            &i18n::tr("editor.post_login_expect"),
+            existing
+                .as_ref()
+                .map(|c| c.post_login_expect.clone())
+                .unwrap_or_default(),
+        ),
+        post_login_enabled: Rc::new(Cell::new(
+            existing.as_ref().is_some_and(|c| c.post_login_enabled),
+        )),
         fg: input(
             window,
             cx,
@@ -606,6 +728,25 @@ fn build_dialog(
         );
         editor.subscriptions.borrow_mut().push(subscription);
     }
+
+    // Picking a post-login script records its stable id, not its display name.
+    {
+        let editor_script = editor.clone();
+        let subscription = cx.subscribe(
+            &editor.post_login_picker,
+            move |_, event: &ComboboxEvent<SearchableVec<ScriptCandidate>>, cx| {
+                let ComboboxEvent::Change(values) = event else {
+                    return;
+                };
+                let Some(id) = values.first() else {
+                    return;
+                };
+                *editor_script.post_login_script.borrow_mut() = id.clone();
+                refresh(&editor_script, cx);
+            },
+        );
+        editor.subscriptions.borrow_mut().push(subscription);
+    }
     // The builder is Fn and re-runs on every render; focusing inside it would
     // yank focus back to Name on each keystroke and defeat Tab traversal.
     let focused_once = Rc::new(Cell::new(false));
@@ -757,8 +898,42 @@ fn section_body(editor: &Rc<Editor>, window: &mut Window, cx: &mut App) -> gpui_
         4 => tunnels_body(editor, window, cx),
         5 => sftp_body(editor, cx),
         6 => highlight_body(editor, cx),
-        _ => colors_body(editor, cx),
+        7 => colors_body(editor, cx),
+        _ => post_login_body(editor, cx),
     }
+}
+
+fn post_login_body(editor: &Rc<Editor>, cx: &mut App) -> gpui_kit::AnyElement {
+    let enabled = editor.post_login_enabled.clone();
+    let editor_click = editor.clone();
+    v_flex()
+        .gap_3()
+        .child(
+            Checkbox::new("post-login-enabled")
+                .label(i18n::tr("editor.post_login_enabled"))
+                .checked(enabled.get())
+                .on_click(move |checked, _, cx| {
+                    enabled.set(*checked);
+                    refresh(&editor_click, cx);
+                }),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::text::CONTROL))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(i18n::tr("editor.post_login_script")),
+                )
+                .child(Combobox::new(&editor.post_login_picker).small()),
+        )
+        .child(field(
+            i18n::tr("editor.post_login_expect"),
+            &editor.post_login_expect,
+            cx,
+        ))
+        .into_any_element()
 }
 
 /// Password or key-passphrase plus the key file, which is picked with the file
@@ -1386,6 +1561,15 @@ fn save(
         .collect();
     drop(jumps);
 
+    let post_login_enabled = editor.post_login_enabled.get();
+    let post_login_script = editor.post_login_script.borrow().trim().to_string();
+    let post_login_expect = editor.post_login_expect.read(cx).value().to_string();
+    if let Err(key) =
+        validate_post_login(post_login_enabled, &post_login_script, &post_login_expect)
+    {
+        return fail(window, cx, i18n::tr(key));
+    }
+
     let result = {
         let mut guard = vault_service::lock_state(vault);
         match guard.as_mut() {
@@ -1416,6 +1600,9 @@ fn save(
                 conn.jump = jump;
                 conn.jump_disabled = jump_disabled;
                 conn.tunnels = tunnels;
+                conn.post_login_script = post_login_script;
+                conn.post_login_expect = post_login_expect;
+                conn.post_login_enabled = post_login_enabled;
                 store::conn_upsert(vault, conn, editor.parent.clone())
             }
             None => Err("locked".into()),
@@ -1470,6 +1657,113 @@ mod tests {
         assert_eq!(bastions.len(), 2);
         assert_eq!(bastions[0].value().as_str(), "c1");
         assert_eq!(bastions[1].value().as_str(), "c2");
+    }
+
+    #[test]
+    fn post_login_candidates_keep_stable_ids_and_preserve_missing_selection() {
+        let tree = vec![
+            ScriptSummary::Folder {
+                id: "f1".into(),
+                name: "Ops".into(),
+                children: vec![
+                    ScriptSummary::Script {
+                        id: "s1".into(),
+                        name: "same".into(),
+                        updated_at: 0,
+                        size: 0,
+                        favorite: false,
+                    },
+                    ScriptSummary::Script {
+                        id: "s2".into(),
+                        name: "same".into(),
+                        updated_at: 0,
+                        size: 0,
+                        favorite: false,
+                    },
+                ],
+            },
+            ScriptSummary::Script {
+                id: "s3".into(),
+                name: "solo".into(),
+                updated_at: 0,
+                size: 0,
+                favorite: false,
+            },
+        ];
+
+        let candidates = script_candidates_from_tree(&tree, "s2", "No script".into());
+        let ids: Vec<&str> = candidates.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["", "s1", "s2", "s3"]);
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|item| item.title() == "same")
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "s2"],
+            "duplicate display names keep distinct stable ids"
+        );
+
+        // A saved id whose script was deleted stays selected for editing.
+        let missing = script_candidates_from_tree(&tree, "gone", "No script".into());
+        assert_eq!(missing[1].id, "gone");
+        assert!(missing[1].name.contains("missing"));
+        assert_eq!(missing[0].id, "");
+    }
+
+    #[test]
+    fn post_login_validation_requires_script_and_expect_only_when_enabled() {
+        // Disabled connections may keep stale values and still save.
+        assert_eq!(validate_post_login(false, "", ""), Ok(()));
+        assert_eq!(validate_post_login(false, "s1", "prompt"), Ok(()));
+
+        assert_eq!(
+            validate_post_login(true, "  ", "prompt"),
+            Err("editor.error.post_login_script")
+        );
+        assert_eq!(
+            validate_post_login(true, "s1", " \t"),
+            Err("editor.error.post_login_expect")
+        );
+        assert_eq!(validate_post_login(true, "s1", "$ "), Ok(()));
+    }
+
+    #[gpui_kit::test]
+    fn picker_delegate_filters_script_candidates_by_name_and_missing_id(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            let tree = vec![ScriptSummary::Script {
+                id: "stable-1".into(),
+                name: "Deploy".into(),
+                updated_at: 0,
+                size: 0,
+                favorite: false,
+            }];
+            let mut items = SearchableVec::new(script_candidates_from_tree(
+                &tree,
+                "gone",
+                "No script".into(),
+            ));
+            _ = items.perform_search("deploy", window, cx);
+            assert_eq!(items.items_count(0), 1);
+            assert_eq!(
+                items
+                    .item(IndexPath::new(0))
+                    .map(|item| item.value().as_str()),
+                Some("stable-1")
+            );
+
+            _ = items.perform_search("gone", window, cx);
+            assert_eq!(items.items_count(0), 1);
+            assert_eq!(
+                items
+                    .item(IndexPath::new(0))
+                    .map(|item| item.value().as_str()),
+                Some("gone")
+            );
+        });
     }
 
     #[test]

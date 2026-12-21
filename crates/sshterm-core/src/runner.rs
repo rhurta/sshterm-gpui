@@ -277,13 +277,21 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                 })?),
                 "confirm" => Step::Confirm(arg.into()),
                 "secret" => {
+                    if arg.is_empty() {
+                        return Err(RunnerError(format!("line {}: missing secret name", i + 1)));
+                    }
                     let (name, prompt) = arg.split_once(' ').unwrap_or((arg, ""));
                     Step::Secret {
                         name: name.into(),
                         prompt: prompt.into(),
                     }
                 }
-                "run" => Step::Run(arg.into()),
+                "run" => {
+                    if arg.is_empty() {
+                        return Err(RunnerError(format!("line {}: missing script name", i + 1)));
+                    }
+                    Step::Run(arg.into())
+                }
                 _ => return Err(RunnerError(format!("line {}: unknown operation", i + 1))),
             };
         steps.push(step);
@@ -720,6 +728,54 @@ mod tests {
     #[test]
     fn parses_plain_script() {
         assert_eq!(parse("send: hello\nexpect: ready").unwrap().steps.len(), 2)
+    }
+    #[test]
+    fn rejects_empty_secret_name_with_line_number() {
+        assert_eq!(
+            parse("secret:").unwrap_err(),
+            RunnerError("line 1: missing secret name".into())
+        );
+        assert_eq!(
+            parse("secret:   ").unwrap_err(),
+            RunnerError("line 1: missing secret name".into())
+        );
+        assert_eq!(
+            parse("send: hi\n# comment\nsecret:  ").unwrap_err(),
+            RunnerError("line 3: missing secret name".into())
+        );
+    }
+    #[test]
+    fn rejects_empty_run_script_name_with_line_number() {
+        assert_eq!(
+            parse("run:").unwrap_err(),
+            RunnerError("line 1: missing script name".into())
+        );
+        assert_eq!(
+            parse("run: \t").unwrap_err(),
+            RunnerError("line 1: missing script name".into())
+        );
+        assert_eq!(
+            parse("\nrun:   ").unwrap_err(),
+            RunnerError("line 2: missing script name".into())
+        );
+    }
+    #[test]
+    fn parses_secret_and_run_with_required_operands() {
+        let script = parse("secret: password\nsecret: token Enter token\nrun: child").unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Secret {
+                    name: "password".into(),
+                    prompt: String::new(),
+                },
+                Step::Secret {
+                    name: "token".into(),
+                    prompt: "Enter token".into(),
+                },
+                Step::Run("child".into()),
+            ]
+        );
     }
     #[test]
     fn parses_expect_timeout_default_and_override() {

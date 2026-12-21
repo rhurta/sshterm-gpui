@@ -179,6 +179,13 @@ pub struct Connection {
     /// Plain-text commands sent after login (never contains credential metadata).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub post_login: String,
+    /// Stable PD5 script id to run after the configured expect pattern matches.
+    /// Empty means no script is selected.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_login_script: String,
+    /// Explicit terminal text expected before the initial post-login script.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_login_expect: String,
     #[serde(default)]
     pub post_login_enabled: bool,
     #[serde(default)]
@@ -212,6 +219,8 @@ impl Default for Connection {
             sftp: None,
             highlight: Vec::new(),
             post_login: String::new(),
+            post_login_script: String::new(),
+            post_login_expect: String::new(),
             post_login_enabled: false,
             post_login_reconnect: false,
             legacy_password: None,
@@ -821,6 +830,8 @@ mod tests {
             serde_json::from_str(r#"{"id":"c1","name":"old","host":"h","port":22,"user":"u"}"#)
                 .unwrap();
         assert!(legacy.post_login.is_empty());
+        assert!(legacy.post_login_script.is_empty());
+        assert!(legacy.post_login_expect.is_empty());
         assert!(!legacy.post_login_enabled);
         assert!(!legacy.post_login_reconnect);
 
@@ -833,6 +844,23 @@ mod tests {
         let json = serde_json::to_string(&configured).unwrap();
         let restored: Connection = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, configured);
+    }
+
+    #[test]
+    fn post_login_script_persists_stable_script_id_across_roundtrip() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let configured = Connection {
+            post_login_script: id.into(),
+            ..Connection::default()
+        };
+        let json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(json["post_login_script"], id);
+
+        let restored: Connection = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.post_login_script, id);
+
+        let empty = serde_json::to_value(Connection::default()).unwrap();
+        assert!(empty.get("post_login_script").is_none());
     }
 
     #[test]

@@ -34,11 +34,14 @@ impl Drop for SessionManager {
     }
 }
 
-/// What the owner of a session receives. `Data` goes to the terminal parser,
-/// `Error` is a diagnostic for the pane status, `Closed` ends the session.
+/// What the owner of a session receives. `Data` is remote terminal output;
+/// `LocalData` is locally generated status/banner text that is displayed in
+/// the terminal but is not remote output (post-login readiness ignores it);
+/// `Error` is a diagnostic for the pane status; `Closed` ends the session.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Data(Vec<u8>),
+    LocalData(Vec<u8>),
     Error(String),
     Closed,
 }
@@ -321,7 +324,7 @@ impl SessionManager {
             "sshterm: connecting{} to {}@{}:{} ...\r\n",
             route, cfg.user, cfg.host, cfg.port
         );
-        let _ = tx.send(SessionEvent::Data(banner.into_bytes())).await;
+        let _ = tx.send(SessionEvent::LocalData(banner.into_bytes())).await;
 
         let event_id = id.clone();
         tokio::spawn(async move {
@@ -475,7 +478,7 @@ impl SessionManager {
 
         let (tx, session_rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
         let banner = format!("sshterm: starting {name} ...\r\n");
-        let _ = tx.send(SessionEvent::Data(banner.into_bytes())).await;
+        let _ = tx.send(SessionEvent::LocalData(banner.into_bytes())).await;
         let event_id = id.clone();
         tokio::spawn(async move {
             while let Some(bytes) = rx.recv().await {

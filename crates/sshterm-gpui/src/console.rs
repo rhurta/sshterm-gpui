@@ -12,15 +12,17 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::carousel::{Carousel, CarouselContent, CarouselItem, CarouselState};
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, WindowExt, h_flex, v_flex};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
     KeyBinding, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, relative,
 };
+use sshterm_core::runner::RunReport;
 use sshterm_core::script_store::{self, ScriptsState};
 use sshterm_core::session::SessionManager;
 use sshterm_core::vault::scripts::{FavoriteScript, ScriptDetail};
@@ -36,6 +38,66 @@ gpui_kit::actions!(console, [SendCurrentLine]);
 const FAVORITES_HEIGHT: f32 = 32.;
 const FAVORITE_MIN_WIDTH: f32 = 120.;
 const FAVORITE_GAP: f32 = 4.;
+
+/// Fill named `%{placeholder}` slots in a translated console string.
+fn tr_with_values(key: &str, replacements: &[(&str, &str)]) -> String {
+    let mut value = i18n::tr(key);
+    for (name, replacement) in replacements {
+        value = value.replace(&format!("%{{{name}}}"), replacement);
+    }
+    value
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunStatus {
+    message: String,
+    error: bool,
+}
+
+fn script_run_running_status(script_name: &str, target_name: &str) -> RunStatus {
+    RunStatus {
+        message: tr_with_values(
+            "console.status.script_running",
+            &[("script", script_name), ("target", target_name)],
+        ),
+        error: false,
+    }
+}
+
+fn script_run_finished_status(
+    script_name: &str,
+    target_name: &str,
+    result: &Result<RunReport, String>,
+) -> RunStatus {
+    match result {
+        Ok(report) => RunStatus {
+            message: tr_with_values(
+                "console.status.script_done",
+                &[
+                    ("script", script_name),
+                    ("target", target_name),
+                    ("steps", &report.steps.len().to_string()),
+                ],
+            ),
+            error: false,
+        },
+        Err(error) => RunStatus {
+            message: tr_with_values(
+                "console.status.script_failed",
+                &[
+                    ("script", script_name),
+                    ("target", target_name),
+                    ("error", error),
+                ],
+            ),
+            error: true,
+        },
+    }
+}
+
+fn run_completion_is_current(generation: u64, finished_generation: u64) -> bool {
+    generation == finished_generation
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TargetMode {
@@ -513,6 +575,50 @@ pub enum LoadHow {
     Append,
 }
 
+/// Why the Run button cannot start a manual script execution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunBlock {
+    NoScript,
+    NoTarget,
+    MultipleTargets,
+}
+
+/// Manual runs execute the loaded, saved script against exactly one connected
+/// session. Broadcasting a script or running an unsaved draft is not allowed.
+pub fn run_block(has_loaded_script: bool, target_count: usize) -> Option<RunBlock> {
+    if !has_loaded_script {
+        Some(RunBlock::NoScript)
+    } else if target_count == 0 {
+        Some(RunBlock::NoTarget)
+    } else if target_count != 1 {
+        Some(RunBlock::MultipleTargets)
+    } else {
+        None
+    }
+}
+
+/// Appending mixes the draft with another source, so it must not stay linked to
+/// a single saved script that Run could execute.
+fn loaded_after_load(how: LoadHow, loaded: LoadedScript) -> Option<LoadedScript> {
+    match how {
+        LoadHow::Replace => Some(loaded),
+        LoadHow::Append => None,
+    }
+}
+
+fn send_is_enabled(sending: bool, running: bool, target_count: usize) -> bool {
+    !sending && !running && target_count > 0
+}
+
+fn run_is_enabled(
+    has_loaded_script: bool,
+    running: bool,
+    sending: bool,
+    has_pending_send: bool,
+) -> bool {
+    has_loaded_script && !running && !sending && !has_pending_send
+}
+
 pub struct ConsolePanel {
     workspace: WeakEntity<Workspace>,
     sessions: Arc<SessionManager>,
@@ -541,6 +647,13 @@ pub struct ConsolePanel {
     status: SharedString,
     status_error: bool,
     sending: bool,
+    /// True while a loaded PD5 script is being run manually.
+    running: bool,
+    /// The generation of the currently active run, if any.
+    active_run_generation: Option<u64>,
+    /// Incremented when a run starts or when the loaded script/draft changes so
+    /// late async completions cannot overwrite newer console status.
+    run_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -588,6 +701,9 @@ impl ConsolePanel {
             status: SharedString::default(),
             status_error: false,
             sending: false,
+            running: false,
+            active_run_generation: None,
+            run_generation: 0,
             _subscriptions: Vec::new(),
         };
         this._subscriptions
@@ -675,6 +791,9 @@ impl ConsolePanel {
     }
 
     fn confirm_pending(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         if let Some(pending) = self.pending.take() {
             self.refresh_layout(cx);
             self.send_now(pending.text, pending.targets, cx);
@@ -730,6 +849,9 @@ impl ConsolePanel {
     }
 
     fn maybe_send(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         let resolution = self.current_resolution(cx);
         if resolution.targets.is_empty() {
             self.status_error = true;
@@ -831,6 +953,7 @@ impl ConsolePanel {
 
     pub fn set_loaded(&mut self, loaded: LoadedScript) {
         self.loaded = Some(loaded);
+        self.run_generation = self.run_generation.wrapping_add(1);
     }
 
     pub fn set_status(&mut self, message: impl Into<SharedString>, error: bool) {
@@ -877,17 +1000,22 @@ impl ConsolePanel {
             };
             editor.set_value(text, window, cx);
         });
-        // Appending mixes sources, so it keeps the previous link when there was one.
-        if how == LoadHow::Replace || self.loaded.is_none() {
-            self.loaded = Some(LoadedScript {
+        self.loaded = loaded_after_load(
+            how,
+            LoadedScript {
                 id,
                 name: name.clone(),
-            });
-        }
+            },
+        );
         self.pending_load = None;
         self.pending = None;
+        self.run_generation = self.run_generation.wrapping_add(1);
         self.status_error = false;
-        self.status = i18n::tr_with("console.status.script", "name", &name).into();
+        self.status = if how == LoadHow::Replace {
+            i18n::tr_with("console.status.script", "name", &name).into()
+        } else {
+            i18n::tr_with("console.status.script_appended", "name", &name).into()
+        };
         self.refresh_layout(cx);
         cx.notify();
     }
@@ -916,6 +1044,7 @@ impl ConsolePanel {
         self.editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.loaded = None;
+        self.run_generation = self.run_generation.wrapping_add(1);
         if self.pending_load.take().is_some() {
             self.refresh_layout(cx);
         }
@@ -940,6 +1069,162 @@ impl ConsolePanel {
         let scripts = Arc::clone(&self.scripts);
         scripts_dialog::open_load(window, cx, scripts, self.rt.clone(), console);
     }
+
+    fn open_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_help_dialog(window, cx);
+    }
+
+    /// Run the loaded, saved PD5 script against the single resolved target.
+    /// Unsaved editor edits are deliberately ignored: the saved library copy
+    /// is what the runner loads.
+    fn start_run(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.sending || self.pending.is_some() {
+            return;
+        }
+        let loaded = self.loaded.clone();
+        let resolution = self.current_resolution(cx);
+        match run_block(loaded.is_some(), resolution.targets.len()) {
+            Some(RunBlock::NoScript) => return,
+            Some(RunBlock::NoTarget) => {
+                self.status_error = true;
+                self.status = i18n::tr("console.status.no_target").into();
+                cx.notify();
+                return;
+            }
+            Some(RunBlock::MultipleTargets) => {
+                self.status_error = true;
+                self.status = i18n::tr("console.status.script_no_single_target").into();
+                cx.notify();
+                return;
+            }
+            None => {}
+        }
+        let loaded = loaded.expect("run_block requires a loaded script");
+        let target = resolution
+            .targets
+            .into_iter()
+            .next()
+            .expect("run_block requires one target");
+        match script_store::get(&self.scripts, &loaded.id) {
+            Ok(detail) => self.begin_script_run(detail, target, cx),
+            Err(_) => {
+                self.status_error = true;
+                self.status = i18n::tr("console.status.script_not_saved").into();
+                cx.notify();
+            }
+        }
+    }
+
+    fn begin_script_run(
+        &mut self,
+        detail: ScriptDetail,
+        target: ConsoleSession,
+        cx: &mut Context<Self>,
+    ) {
+        let started = self.workspace.update(cx, |workspace, cx| {
+            workspace.start_manual_script(&detail.id, &target.session_id, cx)
+        });
+        let run = match started {
+            Ok(Ok(run)) => run,
+            Ok(Err(error)) => {
+                let status = script_run_finished_status(&detail.name, &target.name, &Err(error));
+                self.status_error = status.error;
+                self.status = status.message.into();
+                cx.notify();
+                return;
+            }
+            Err(_) => {
+                let status = script_run_finished_status(
+                    &detail.name,
+                    &target.name,
+                    &Err("workspace is no longer available".to_string()),
+                );
+                self.status_error = status.error;
+                self.status = status.message.into();
+                cx.notify();
+                return;
+            }
+        };
+
+        self.running = true;
+        self.run_generation = self.run_generation.wrapping_add(1);
+        let generation = self.run_generation;
+        self.active_run_generation = Some(generation);
+        let status = script_run_running_status(&run.script_name, &run.session_name);
+        self.status_error = status.error;
+        self.status = status.message.into();
+        cx.notify();
+
+        let script_name = run.script_name;
+        let target_name = run.session_name;
+        cx.spawn(async move |this, cx| {
+            let result = match run.result.await {
+                Ok(result) => result,
+                Err(_) => Err("script run was cancelled".to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.active_run_generation == Some(generation) {
+                    this.active_run_generation = None;
+                    this.running = false;
+                }
+                if run_completion_is_current(this.run_generation, generation) {
+                    let status = script_run_finished_status(&script_name, &target_name, &result);
+                    this.status_error = status.error;
+                    this.status = status.message.into();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+/// Help popup describing the PD5 script grammar, variables and limitations.
+fn open_help_dialog(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let (_, height) = theme::dialog_size(window.viewport_size());
+        let theme = cx.theme().clone();
+        let body = i18n::tr("console.help.body");
+        let line_color = theme.foreground;
+        let lines = body.lines().map(move |line| {
+            let line = if line.trim().is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            };
+            div()
+                .text_size(px(theme::text::BODY))
+                .text_color(line_color)
+                .child(line)
+        });
+        dialog
+            .title(i18n::tr("console.help.title"))
+            .bg(theme::opaque_surface(cx.theme().popover))
+            .width(px(640.))
+            .h(height)
+            .centered()
+            .footer(
+                DialogFooter::new().child(
+                    DialogClose::new()
+                        .trigger(|button| button.small().label(i18n::tr("console.help.close"))),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .overflow_y_scrollbar()
+                    .children(lines)
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(theme::text::META))
+                            .text_color(theme.muted_foreground)
+                            .child(i18n::tr("console.help.run_note")),
+                    ),
+            )
+    });
 }
 
 impl Render for ConsolePanel {
@@ -971,7 +1256,13 @@ impl Render for ConsolePanel {
             .collect();
         let target_count = resolution.targets.len();
         let has_protected = sessions.iter().any(|s| s.protected && s.connected);
-        let can_send = !self.sending && !target_ids.is_empty();
+        let can_send = send_is_enabled(self.sending, self.running, target_ids.len());
+        let can_run = run_is_enabled(
+            self.loaded.is_some(),
+            self.running,
+            self.sending,
+            self.pending.is_some(),
+        );
 
         let mut header = h_flex()
             .items_center()
@@ -1048,18 +1339,40 @@ impl Render for ConsolePanel {
                     })),
             );
         }
-        header = header.child(
-            Button::new("console-send")
-                .primary()
-                .xsmall()
-                .icon(IconName::ArrowUp)
-                .label(i18n::tr("console.send"))
-                .disabled(!can_send)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send_draft(cx);
-                    this.focus_editor(window, cx);
-                })),
-        );
+        header = header
+            .child(
+                Button::new("console-send")
+                    .primary()
+                    .xsmall()
+                    .icon(IconName::ArrowUp)
+                    .label(i18n::tr("console.send"))
+                    .disabled(!can_send)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.send_draft(cx);
+                        this.focus_editor(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("console-run-script")
+                    .xsmall()
+                    .icon(IconName::Play)
+                    .label(i18n::tr("console.run_script"))
+                    .tooltip(i18n::tr("console.run_script"))
+                    .disabled(!can_run)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_run(cx);
+                    })),
+            )
+            .child(
+                Button::new("console-help")
+                    .ghost()
+                    .xsmall()
+                    .label("?")
+                    .tooltip(i18n::tr("console.help.tooltip"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_help(window, cx);
+                    })),
+            );
 
         let mut list = v_flex()
             .w(px(200.))
@@ -1995,5 +2308,81 @@ mod tests {
             confirmation_reason("echo ok && rm -rf /", 3, false),
             Some(ConfirmationReason::Dangerous)
         );
+    }
+
+    #[test]
+    fn run_requires_a_loaded_script_and_exactly_one_target() {
+        assert_eq!(run_block(false, 1), Some(RunBlock::NoScript));
+        assert_eq!(run_block(false, 0), Some(RunBlock::NoScript));
+        assert_eq!(run_block(true, 0), Some(RunBlock::NoTarget));
+        assert_eq!(run_block(true, 1), None);
+        assert_eq!(run_block(true, 2), Some(RunBlock::MultipleTargets));
+    }
+
+    #[test]
+    fn script_run_status_maps_running_success_and_failure() {
+        let running = script_run_running_status("Deploy", "prod");
+        assert!(!running.error);
+        assert!(running.message.contains("Deploy"));
+        assert!(running.message.contains("prod"));
+        assert!(!running.message.contains("%{"));
+
+        let done = script_run_finished_status(
+            "Deploy",
+            "prod",
+            &Ok(RunReport {
+                steps: vec![
+                    sshterm_core::runner::StepStatus::Completed,
+                    sshterm_core::runner::StepStatus::Completed,
+                ],
+            }),
+        );
+        assert!(!done.error);
+        assert!(done.message.contains("Deploy"));
+        assert!(done.message.contains("prod"));
+        assert!(done.message.contains('2'));
+        assert!(!done.message.contains("%{"));
+
+        let failed =
+            script_run_finished_status("Deploy", "prod", &Err("expect timed out".to_string()));
+        assert!(failed.error);
+        assert!(failed.message.contains("Deploy"));
+        assert!(failed.message.contains("prod"));
+        assert!(failed.message.contains("expect timed out"));
+        assert!(!failed.message.contains("%{"));
+    }
+
+    #[test]
+    fn stale_script_run_completions_do_not_apply_status() {
+        assert!(run_completion_is_current(4, 4));
+        assert!(!run_completion_is_current(5, 4));
+        assert!(!run_completion_is_current(4, 5));
+    }
+
+    #[test]
+    fn appending_mixes_the_draft_and_disables_run() {
+        let loaded = LoadedScript {
+            id: "s1".into(),
+            name: "Deploy".into(),
+        };
+        assert_eq!(
+            loaded_after_load(LoadHow::Replace, loaded.clone()),
+            Some(loaded.clone())
+        );
+        assert_eq!(loaded_after_load(LoadHow::Append, loaded), None);
+    }
+
+    #[test]
+    fn send_and_run_are_disabled_while_busy() {
+        assert!(send_is_enabled(false, false, 1));
+        assert!(!send_is_enabled(true, false, 1));
+        assert!(!send_is_enabled(false, true, 1));
+        assert!(!send_is_enabled(false, false, 0));
+
+        assert!(run_is_enabled(true, false, false, false));
+        assert!(!run_is_enabled(false, false, false, false));
+        assert!(!run_is_enabled(true, true, false, false));
+        assert!(!run_is_enabled(true, false, true, false));
+        assert!(!run_is_enabled(true, false, false, true));
     }
 }
