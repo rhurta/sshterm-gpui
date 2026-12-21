@@ -9,16 +9,16 @@
 Supported operations:
 
 - `send: <text>` and `send_raw: <text>` produce `Step::Send` and `Step::SendRaw`.
-- `expect: <pattern>` and `expect_regex: <pattern>` produce `Step::Expect { pattern, timeout, on_timeout }`.
+- `expect: <pattern>` produces `Step::Expect { pattern, timeout, on_timeout }`.
   - A plain pattern is a literal; matching single or double quotes are stripped and always force literal interpretation, so `expect: 'literal'` and `expect: '/foo/bar'` are literals even when the content looks like a slash-delimited regex.
-  - Unquoted `expect:` patterns also accept slash-delimited regexes `/expr/` and `/expr/i`. `i` is the only supported flag and compiles as `(?i)expr`; other flags fail with `unsupported regex flags`. `expect_regex:` treats the entire argument (after optional quote stripping) as a regex. Regex syntax is checked during parsing (`invalid expect regex`). Slash-regex detection applies only to unquoted patterns; quote the pattern to match slash-delimited text literally.
+  - An unquoted pattern written as `/expr/` or `/expr/flags` (flags `i`, `m`, `s`) is a regex, compiled as `(?flags)expr`; an invalid regex fails with `invalid expect regex`. Anything else is literal text, including paths such as `/usr/bin` and patterns with unknown flags such as `/x/g`. Quote the pattern to match slash-delimited text literally. The former `expect_regex` operation was removed in S1 (D10).
   - Optional whitespace-separated options are `timeout=<duration>` (default `10s`) and `on_timeout=abort|continue` (default `abort`). Any other `name=value` option is rejected. Options are split outside matching quoted patterns and slash-delimited regexes, so `name=value` text inside those patterns is preserved; quote a plain literal containing a space-separated `name=value` token. Duration syntax is an integer optionally followed by `ms` or `s`; a bare integer means seconds.
 - `sleep: <duration>` produces `Step::Sleep` using the same duration syntax (`500ms`, `5s`, or bare seconds).
 - `confirm: <prompt>` produces `Step::Confirm`.
 - `secret: <name> [prompt]` produces `Step::Secret`; the name ends at the first space and the prompt is the remainder (empty when omitted).
 - `run: <script-name>` produces `Step::Run`.
 
-Unknown operations and malformed lines fail parsing. Only `expect`/`expect_regex` strip surrounding matching quotes; other arguments are taken from the line remainder. `parse` does not interpolate variables; interpolation happens during execution.
+Unknown operations and malformed lines fail parsing. Only `expect` strips surrounding matching quotes; other arguments are taken from the line remainder. `parse` does not interpolate variables; interpolation happens during execution.
 
 ## Execution, sessions, and hooks
 

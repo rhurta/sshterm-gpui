@@ -1177,3 +1177,58 @@ fn scope_script_renames_declared_names_everywhere() {
     assert_eq!(scoped.steps[5], Step::Confirm("ok {{s.mode}}".into()));
     assert_eq!(scoped.params, script.params);
 }
+
+// ---------------------------------------------------------------------------
+// D10: one rule for expect patterns
+// ---------------------------------------------------------------------------
+
+fn expect_pattern(source: &str) -> ExpectPattern {
+    let Step::Expect { pattern, .. } = &parse(source).unwrap().steps[0] else {
+        panic!("expected an expect step");
+    };
+    pattern.clone()
+}
+
+#[test]
+fn expect_pattern_between_slashes_is_a_regex_and_anything_else_is_literal() {
+    assert_eq!(
+        expect_pattern("expect: /READY/"),
+        ExpectPattern::Regex("READY".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: /ready/i timeout=3s"),
+        ExpectPattern::Regex("(?i)ready".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: /^up$/ms"),
+        ExpectPattern::Regex("(?ms)^up$".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: /a b/ timeout=1s"),
+        ExpectPattern::Regex("a b".into())
+    );
+    // Paths, unknown flags and quoted text stay literal.
+    assert_eq!(
+        expect_pattern("expect: /usr/bin"),
+        ExpectPattern::Literal("/usr/bin".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: /x/g"),
+        ExpectPattern::Literal("/x/g".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: '/READY/i'"),
+        ExpectPattern::Literal("/READY/i".into())
+    );
+    assert_eq!(
+        expect_pattern("expect: Password:"),
+        ExpectPattern::Literal("Password:".into())
+    );
+    assert!(parse("expect: /(/").is_err());
+}
+
+#[test]
+fn expect_regex_alias_is_gone() {
+    let error = parse("expect_regex: /x/").unwrap_err();
+    assert!(error.0.contains("unknown operation"), "{error}");
+}

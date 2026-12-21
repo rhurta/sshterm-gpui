@@ -42,7 +42,7 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   intentionally excluded. See
   [docs/productivity-pd4.md](docs/productivity-pd4.md).
 - **PD5 — Runner core and script variables (implemented).** The core runner now
-  covers line-oriented parsing (`send`, `send_raw`, `expect`/`expect_regex`,
+  covers line-oriented parsing (`send`, `send_raw`, `expect`,
   `sleep`, `confirm`, `secret`, `run`), a 10-second default expect timeout with
   `timeout`/`on_timeout` policies, async execution through `Session` and
   `RunnerHooks`, cooperative cancellation between steps with limited in-flight
@@ -58,7 +58,8 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   `buffer`. Scripts gain `param:` input declarations (merged with the vault
   metadata, `param:` wins), `default:`, `set:`, `unset:` and `append:`, list
   values, an expression language and `if` / `elif` / `else` / `end` blocks. The
-  literal-brace escape is now `\{{`. See
+  literal-brace escape is now `\{{`, and `expect` uses one rule: `/expr/flags` is a regex,
+  anything else is literal (the `expect_regex` alias was removed). See
   [docs/scripting-s1.md](docs/scripting-s1.md). Output capture, text and list
   functions (S2) and `foreach` and the other control operations (S3) are not
   included.

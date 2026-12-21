@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use regex::Regex;
-
-use super::expr::is_identifier;
+use super::expr::{compile_regex_source, is_identifier};
 use super::vars::declaration_name;
 use super::{ExpectPattern, Expr, IfArm, RunnerError, Script, Step, TimeoutPolicy, parse_expr};
 use crate::vault::scripts::ScriptVariable;
@@ -121,7 +119,7 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
             match op.trim() {
                 "send" => Step::Send(arg.into()),
                 "send_raw" => Step::SendRaw(arg.into()),
-                "expect" | "expect_regex" => {
+                "expect" => {
                     let (pattern_text, options) = split_expect_options(arg);
                     let mut timeout = Duration::from_secs(10);
                     let mut on_timeout = TimeoutPolicy::Abort;
@@ -150,41 +148,14 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                     }
                     let quoted = is_quoted(pattern_text);
                     let pattern_text = unquote(pattern_text);
-                    let pattern = if op.trim() == "expect_regex" {
-                        ExpectPattern::Regex(pattern_text.into())
-                    } else if quoted {
-                        ExpectPattern::Literal(pattern_text.into())
-                    } else if pattern_text.starts_with('/')
-                        && !pattern_text[1..].contains('/')
-                        && !pattern_text.contains(' ')
-                        && !pattern_text.contains('.')
-                    {
-                        ExpectPattern::Literal(pattern_text.into())
-                    } else if pattern_text.starts_with('/')
-                        && pattern_text.rfind('/').is_some_and(|p| p > 0)
-                    {
-                        let end = pattern_text.rfind('/').unwrap();
-                        let expr = &pattern_text[1..end];
-                        let flags = &pattern_text[end + 1..];
-                        if flags != "" && flags != "i" {
-                            return Err(RunnerError(format!(
-                                "line {}: unsupported regex flags",
-                                i + 1
-                            )));
+                    let pattern = match split_regex_literal(pattern_text) {
+                        Some((expr, flags)) if !quoted => {
+                            ExpectPattern::Regex(compile_regex_source(expr, flags).map_err(
+                                |_| RunnerError(format!("line {}: invalid expect regex", i + 1)),
+                            )?)
                         }
-                        ExpectPattern::Regex(if flags == "i" {
-                            format!("(?i){expr}")
-                        } else {
-                            expr.into()
-                        })
-                    } else {
-                        ExpectPattern::Literal(pattern_text.into())
+                        _ => ExpectPattern::Literal(pattern_text.into()),
                     };
-                    if let ExpectPattern::Regex(expr) = &pattern {
-                        Regex::new(expr).map_err(|_| {
-                            RunnerError(format!("line {}: invalid expect regex", i + 1))
-                        })?;
-                    }
                     Step::Expect {
                         pattern,
                         timeout,
@@ -479,13 +450,29 @@ fn slash_expect_end(text: &str) -> Option<usize> {
             continue;
         }
         let tail = &text[i + 1..];
-        let flags_len = usize::from(tail.starts_with('i'));
+        let flags_len = tail
+            .bytes()
+            .take_while(|b| matches!(b, b'i' | b'm' | b's'))
+            .count();
         let after_flags = &tail[flags_len..];
         if after_flags.is_empty() || after_flags.chars().next().is_some_and(char::is_whitespace) {
             closing = Some(i + 1 + flags_len);
         }
     }
     closing
+}
+
+/// `/expr/flags` with flags in `i`, `m`, `s` is a regex; anything else is literal text.
+fn split_regex_literal(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    let end = text.rfind('/').filter(|&end| end > 0)?;
+    let flags = &text[end + 1..];
+    flags
+        .bytes()
+        .all(|b| matches!(b, b'i' | b'm' | b's'))
+        .then(|| (&text[1..end], flags))
 }
 
 fn is_expect_option_token(token: &str) -> bool {
