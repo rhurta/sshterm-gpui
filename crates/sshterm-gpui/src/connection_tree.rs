@@ -150,7 +150,9 @@ impl ConnectionTree {
             expanded,
             meta: BTreeMap::new(),
             recent_connections,
-            recent_expanded: true,
+            // Persist the synthetic Recents section through the same stable-ID
+            // expansion map used by ordinary connection folders.
+            recent_expanded: expanded.get(RECENTS_ID).copied().unwrap_or(true),
             query: String::new(),
             tag_suggestions: Vec::new(),
             tag_suggestions_active: false,
@@ -178,6 +180,9 @@ impl ConnectionTree {
                 };
                 if id == RECENTS_ID {
                     this.recent_expanded = expanded;
+                    let _ = workspace.update(cx, |ws, _| {
+                        ws.set_folder_expanded(id, expanded);
+                    });
                     cx.notify();
                     return;
                 }
