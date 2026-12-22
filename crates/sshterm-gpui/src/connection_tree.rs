@@ -1737,7 +1737,8 @@ mod tests {
 
     use super::{
         RECENTS_ID, ancestor_folders, apply_tag_suggestion, is_type_to_search_character,
-        recents_tree_item, saved_tags, suggest_tags, tag_filtered_connections,
+        recent_folder_expanded, recents_tree_item, saved_tags, suggest_tags,
+        tag_filtered_connections,
     };
     use gpui_kit::Keystroke;
     use sshterm_core::vault::{Connection, TreeNode};
