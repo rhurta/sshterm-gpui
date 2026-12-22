@@ -140,6 +140,7 @@ impl ConnectionTree {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr("tree.search")));
         let tree_state = cx.new(|cx| TreeState::new(cx));
+        let recent_expanded = expanded.get(RECENTS_ID).copied().unwrap_or(true);
         let mut this = Self {
             vault,
             scripts,
@@ -152,7 +153,7 @@ impl ConnectionTree {
             recent_connections,
             // Persist the synthetic Recents section through the same stable-ID
             // expansion map used by ordinary connection folders.
-            recent_expanded: expanded.get(RECENTS_ID).copied().unwrap_or(true),
+            recent_expanded,
             query: String::new(),
             tag_suggestions: Vec::new(),
             tag_suggestions_active: false,
