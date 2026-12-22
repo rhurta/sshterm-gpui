@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 struct SimSession {
     events: Vec<String>,
-    expect_results: VecDeque<Result<bool, RunnerError>>,
+    expect_results: VecDeque<Result<ExpectOutcome, RunnerError>>,
 }
 
 impl SimSession {
@@ -15,7 +15,22 @@ impl SimSession {
     ) -> Self {
         Self {
             events: Vec::new(),
-            expect_results: expect_results.into_iter().collect(),
+            expect_results: expect_results
+                .into_iter()
+                .map(|result| {
+                    result.map(|matched| ExpectOutcome {
+                        matched,
+                        ..ExpectOutcome::default()
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn with_outcomes(outcomes: impl IntoIterator<Item = ExpectOutcome>) -> Self {
+        Self {
+            events: Vec::new(),
+            expect_results: outcomes.into_iter().map(Ok).collect(),
         }
     }
 }
@@ -36,13 +51,23 @@ impl Session for SimSession {
         &mut self,
         pattern: &ExpectPattern,
         _timeout: Duration,
-    ) -> Result<bool, RunnerError> {
+        settle: Duration,
+    ) -> Result<ExpectOutcome, RunnerError> {
         let description = match pattern {
             ExpectPattern::Literal(value) => format!("literal:{value}"),
             ExpectPattern::Regex(value) => format!("regex:{value}"),
         };
-        self.events.push(format!("expect:{description}"));
-        self.expect_results.pop_front().unwrap_or(Ok(false))
+        if settle.is_zero() {
+            self.events.push(format!("expect:{description}"));
+        } else {
+            self.events.push(format!(
+                "expect:{description} settle={}ms",
+                settle.as_millis()
+            ));
+        }
+        self.expect_results
+            .pop_front()
+            .unwrap_or(Ok(ExpectOutcome::timed_out()))
     }
 
     async fn sleep(&mut self, duration: Duration) -> Result<(), RunnerError> {
@@ -177,21 +202,23 @@ fn expect_options_accept_whitespace_separators() {
     )
     .unwrap();
     assert!(matches!(
-        &script.steps[0],
-        Step::Expect {
-            pattern: ExpectPattern::Literal(s),
-            timeout,
-            on_timeout: TimeoutPolicy::Continue,
-        } if s == "ready" && *timeout == Duration::from_secs(2)
-    ));
+               &script.steps[0],
+               Step::Expect {
+                   pattern: ExpectPattern::Literal(s),
+                   timeout,
+                   on_timeout: TimeoutPolicy::Continue,
+    ..
+               } if s == "ready" && *timeout == Duration::from_secs(2)
+           ));
     assert!(matches!(
-        &script.steps[1],
-        Step::Expect {
-            pattern: ExpectPattern::Literal(s),
-            timeout,
-            on_timeout: TimeoutPolicy::Continue,
-        } if s == "prompt" && *timeout == Duration::from_millis(500)
-    ));
+               &script.steps[1],
+               Step::Expect {
+                   pattern: ExpectPattern::Literal(s),
+                   timeout,
+                   on_timeout: TimeoutPolicy::Continue,
+    ..
+               } if s == "prompt" && *timeout == Duration::from_millis(500)
+           ));
 }
 #[test]
 fn expect_options_reject_unknown_key_value_tokens() {
@@ -219,21 +246,23 @@ fn expect_option_text_inside_quoted_and_slash_patterns_is_preserved() {
     )
     .unwrap();
     assert!(matches!(
-        &script.steps[0],
-        Step::Expect {
-            pattern: ExpectPattern::Literal(s),
-            timeout,
-            on_timeout: TimeoutPolicy::Abort,
-        } if s == "ready timeout=5" && *timeout == Duration::from_secs(2)
-    ));
+               &script.steps[0],
+               Step::Expect {
+                   pattern: ExpectPattern::Literal(s),
+                   timeout,
+                   on_timeout: TimeoutPolicy::Abort,
+    ..
+               } if s == "ready timeout=5" && *timeout == Duration::from_secs(2)
+           ));
     assert!(matches!(
-        &script.steps[1],
-        Step::Expect {
-            pattern: ExpectPattern::Regex(s),
-            timeout,
-            on_timeout: TimeoutPolicy::Continue,
-        } if s == "ready timeout=5" && *timeout == Duration::from_secs(10)
-    ));
+               &script.steps[1],
+               Step::Expect {
+                   pattern: ExpectPattern::Regex(s),
+                   timeout,
+                   on_timeout: TimeoutPolicy::Continue,
+    ..
+               } if s == "ready timeout=5" && *timeout == Duration::from_secs(10)
+           ));
 }
 #[test]
 fn expect_plain_pattern_text_is_preserved() {
@@ -355,6 +384,7 @@ async fn executor_preserves_expect_then_send_order() {
                 pattern: ExpectPattern::Literal("ready".into()),
                 timeout: Duration::from_secs(7),
                 on_timeout: TimeoutPolicy::Abort,
+                capture: ExpectCapture::default(),
             },
             Step::Send("next".into()),
         ],
@@ -440,6 +470,7 @@ async fn executor_reports_scripted_expect_timeout() {
             pattern: ExpectPattern::Literal("ready".into()),
             timeout: Duration::from_secs(30),
             on_timeout: TimeoutPolicy::Abort,
+            capture: ExpectCapture::default(),
         }],
     };
     let mut session = SimSession::with_expect_results([Ok(false)]);
@@ -688,7 +719,7 @@ fn expression_syntax_errors_are_reported() {
         "[a",
         "a[0",
         "a = b",
-        "count(x)",
+        "nope(x)",
         "x matches 'text'",
         "x == /re/",
         "/re/",
@@ -698,10 +729,7 @@ fn expression_syntax_errors_are_reported() {
     ] {
         assert!(parse_expr(bad).is_err(), "expected an error for {bad:?}");
     }
-    assert_eq!(
-        parse_expr("count(x)").unwrap_err(),
-        "unknown function: count"
-    );
+    assert_eq!(parse_expr("nope(x)").unwrap_err(), "unknown function: nope");
     let deep = format!("{}1{}", "(".repeat(40), ")".repeat(40));
     assert_eq!(
         parse_expr(&deep).unwrap_err(),
@@ -835,7 +863,7 @@ fn assignment_syntax_errors_carry_line_numbers() {
         ("set: _x = 'a'", 1),
         ("send: ok\nset: x == 'a'", 2),
         ("set: x =", 1),
-        ("append: x = count(y)", 1),
+        ("append: x = nope(y)", 1),
         ("unset: ", 1),
         ("unset: _x", 1),
         ("default: a b = 'c'", 1),
@@ -1172,6 +1200,7 @@ fn scope_script_renames_declared_names_everywhere() {
             pattern: ExpectPattern::Literal("{{s.mode}}".into()),
             timeout: Duration::from_secs(10),
             on_timeout: TimeoutPolicy::Abort,
+            capture: ExpectCapture::default(),
         }
     );
     assert_eq!(scoped.steps[5], Step::Confirm("ok {{s.mode}}".into()));
@@ -1231,4 +1260,603 @@ fn expect_pattern_between_slashes_is_a_regex_and_anything_else_is_literal() {
 fn expect_regex_alias_is_gone() {
     let error = parse("expect_regex: /x/").unwrap_err();
     assert!(error.0.contains("unknown operation"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// S2: functions, capture and prompt
+// ---------------------------------------------------------------------------
+
+fn run_with(
+    source: &str,
+    session: &mut SimSession,
+    variables: &mut Variables,
+) -> Result<RunReport, RunnerError> {
+    let script = parse(source).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let hooks = SimHooks::new(None);
+    let cancelled = AtomicBool::new(false);
+    futures_block(run(&script, session, &hooks, variables, &cancelled))
+}
+
+fn outcome(before: &str, matched_text: &str) -> ExpectOutcome {
+    ExpectOutcome::found(before, matched_text)
+}
+
+#[test]
+fn text_functions() {
+    let mut v = Variables::default();
+    v.insert("out", "alpha\r\n\r\nbeta\n gamma \n");
+    assert_eq!(
+        eval_with("lines(out)", &v),
+        Ok(list(&["alpha", "beta", " gamma "]))
+    );
+    assert_eq!(
+        eval_with("split('a,,b', ',')", &v),
+        Ok(list(&["a", "", "b"]))
+    );
+    assert!(eval_with("split('a', '')", &v).is_err());
+    assert_eq!(eval_with("trim('  x \n')", &v), Ok(text("x")));
+    assert_eq!(eval_with("upper('aBc')", &v), Ok(text("ABC")));
+    assert_eq!(eval_with("lower('aBc')", &v), Ok(text("abc")));
+    assert_eq!(
+        eval_with("replace('a1b22', /[0-9]+/, '#')", &v),
+        Ok(text("a#b#"))
+    );
+    // The replacement is literal: `$1` is not expanded.
+    assert_eq!(
+        eval_with("replace('abc', /(b)/, '[$1]')", &v),
+        Ok(text("a[$1]c"))
+    );
+    assert_eq!(eval_with("shq('it\\'s')", &v), Ok(text("'it'\\''s'")));
+    assert_eq!(eval_with("shq('plain')", &v), Ok(text("'plain'")));
+}
+
+#[test]
+fn match_and_findall_use_the_first_group_or_the_whole_match() {
+    let v = Variables::default();
+    assert_eq!(
+        eval_with("match('load 91% used', /([0-9]+)%/)", &v),
+        Ok(text("91"))
+    );
+    assert_eq!(
+        eval_with("match('load 91% used', /[0-9]+%/)", &v),
+        Ok(text("91%"))
+    );
+    assert_eq!(eval_with("match('nothing', /[0-9]+/)", &v), Ok(text("")));
+    assert_eq!(
+        eval_with("match('AB', /(x)?(B)/i)", &v),
+        Ok(text("")),
+        "an unmatched first group gives an empty text"
+    );
+    assert_eq!(
+        eval_with("findall('a1 b22 c333', /[a-z]([0-9]+)/)", &v),
+        Ok(list(&["1", "22", "333"]))
+    );
+    assert_eq!(
+        eval_with("findall('a1 b22', /[a-z][0-9]+/)", &v),
+        Ok(list(&["a1", "b22"]))
+    );
+    assert_eq!(eval_with("findall('zzz', /[0-9]/)", &v), Ok(list(&[])));
+    assert_eq!(
+        eval_with("findall('up\ndown\nup', /^(d[a-z]+)$/m)", &v),
+        Ok(list(&["down"]))
+    );
+}
+
+#[test]
+fn list_functions() {
+    let mut v = Variables::default();
+    v.insert_value("ifs", list(&["ge-0/0/0", "xe-1/0/0", "ge-0/0/1"]));
+    assert_eq!(
+        eval_with("filter(ifs, /^ge-/)", &v),
+        Ok(list(&["ge-0/0/0", "ge-0/0/1"]))
+    );
+    assert_eq!(
+        eval_with("exclude(ifs, /^ge-/)", &v),
+        Ok(list(&["xe-1/0/0"]))
+    );
+    assert_eq!(eval_with("count(ifs)", &v), Ok(text("3")));
+    assert_eq!(eval_with("count([])", &v), Ok(text("0")));
+    assert_eq!(eval_with("first(ifs)", &v), Ok(text("ge-0/0/0")));
+    assert_eq!(eval_with("last(ifs)", &v), Ok(text("ge-0/0/1")));
+    assert_eq!(eval_with("first([])", &v), Ok(text("")));
+    assert_eq!(
+        eval_with("join(ifs, ', ')", &v),
+        Ok(text("ge-0/0/0, xe-1/0/0, ge-0/0/1"))
+    );
+    assert_eq!(eval_with("count(ifs) > 2", &v), Ok(text("true")));
+    assert_eq!(
+        eval_with("count(filter(ifs, /^zz/)) == 0", &v),
+        Ok(text("true"))
+    );
+    assert_eq!(eval_with("first(lines('x\ny'))", &v), Ok(text("x")));
+}
+
+#[test]
+fn range_is_inclusive_and_bounded() {
+    let v = Variables::default();
+    assert_eq!(eval_with("range(1, 3)", &v), Ok(list(&["1", "2", "3"])));
+    assert_eq!(eval_with("range(2, 2)", &v), Ok(list(&["2"])));
+    assert_eq!(eval_with("range(3, 1)", &v), Ok(list(&[])));
+    assert_eq!(eval_with("range(-1, 1)", &v), Ok(list(&["-1", "0", "1"])));
+    assert!(eval_with("range('a', 3)", &v).is_err());
+    assert!(eval_with("range(1, 10001)", &v).is_err());
+    assert!(eval_with("range(1, 10000)", &v).is_ok());
+}
+
+#[test]
+fn function_calls_are_checked_when_parsed() {
+    for (source, message) in [
+        ("lines()", "lines takes 1 argument"),
+        ("lines('a', 'b')", "lines takes 1 argument"),
+        ("replace('a', /a/)", "replace takes 3 arguments"),
+        (
+            "match('a', 'a')",
+            "match needs a /regex/ literal as argument 2",
+        ),
+        (
+            "filter(['a'], x)",
+            "filter needs a /regex/ literal as argument 2",
+        ),
+        (
+            "match(/a/, /a/)",
+            "only allowed after matches or as a function argument",
+        ),
+        (
+            "upper(/a/)",
+            "only allowed after matches or as a function argument",
+        ),
+        ("count(['a'], )", "unexpected token in expression"),
+        ("count(['a'] 1)", "expected , or )"),
+        ("count(['a']", "expected , or )"),
+        ("nope(1)", "unknown function: nope"),
+    ] {
+        let error = parse_expr(source).unwrap_err();
+        assert!(error.contains(message), "{source:?} -> {error}");
+    }
+    // A function name without a call is an ordinary variable.
+    assert_eq!(parse_expr("count").unwrap(), Expr::Var("count".into()));
+}
+
+#[test]
+fn function_calls_check_argument_types_when_evaluated() {
+    let mut v = Variables::default();
+    v.insert("t", "text");
+    v.insert_value("l", list(&["a"]));
+    for source in [
+        "lines(l)",
+        "count(t)",
+        "join(t, ',')",
+        "split(l, ',')",
+        "trim(l)",
+    ] {
+        assert!(eval_with(source, &v).is_err(), "{source}");
+    }
+    // Secrets are not readable in function arguments either.
+    v.insert("pw", "classified");
+    v.protect("pw");
+    assert!(eval_with("upper(pw)", &v).is_err());
+}
+
+#[test]
+fn parses_expect_capture_options() {
+    let script = parse(
+        "expect: /#/ timeout=3s capture=out match=hit echo=keep\n\
+         expect: ready echo=strip",
+    )
+    .unwrap();
+    let Step::Expect { capture, .. } = &script.steps[0] else {
+        panic!("expected expect");
+    };
+    assert_eq!(
+        capture,
+        &ExpectCapture {
+            before: Some("out".into()),
+            matched: Some("hit".into()),
+            keep_echo: true,
+        }
+    );
+    let Step::Expect { capture, .. } = &script.steps[1] else {
+        panic!("expected expect");
+    };
+    assert_eq!(capture, &ExpectCapture::default());
+    for source in [
+        "expect: x capture=_hidden",
+        "expect: x capture=1bad",
+        "expect: x match=",
+        "expect: x echo=maybe",
+        "expect: x settle=1s",
+    ] {
+        assert!(parse(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn parses_prompt_and_capture() {
+    let script = parse(
+        "prompt: /[>#] *$/ timeout=30s settle=0ms\n\
+         prompt: 'router>'\n\
+         capture: out = show version | include uptime\n\
+         capture: cfg = grep a=b /etc/x",
+    )
+    .unwrap();
+    assert_eq!(
+        script.steps[0],
+        Step::Prompt {
+            pattern: ExpectPattern::Regex("[>#] *$".into()),
+            timeout: Some(Duration::from_secs(30)),
+            settle: Some(Duration::ZERO),
+        }
+    );
+    assert_eq!(
+        script.steps[1],
+        Step::Prompt {
+            pattern: ExpectPattern::Literal("router>".into()),
+            timeout: None,
+            settle: None,
+        }
+    );
+    assert_eq!(
+        script.steps[2],
+        Step::Capture {
+            name: "out".into(),
+            command: "show version | include uptime".into(),
+        }
+    );
+    assert_eq!(
+        script.steps[3],
+        Step::Capture {
+            name: "cfg".into(),
+            command: "grep a=b /etc/x".into(),
+        }
+    );
+    for source in [
+        "prompt:",
+        "prompt: /x/ on_timeout=continue",
+        "prompt: /x/ timeout=soon",
+        "prompt: /x/ settle=soon",
+        "prompt: /(/",
+        "capture: out",
+        "capture: out =",
+        "capture: = ls",
+        "capture: _out = ls",
+        "capture: 1out = ls",
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(error.0.starts_with("line 1:"), "{source} -> {error}");
+    }
+}
+
+#[test]
+fn capture_sends_the_command_and_stores_the_clean_output() {
+    let mut session = SimSession::with_outcomes([outcome(
+        " \r\nshow version\r\nline one\r\nline two\r\nrouter1",
+        "#",
+    )]);
+    let mut variables = Variables::default();
+    run_with(
+        "prompt: /[>#] *$/ timeout=20s\ncapture: out = show version",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(
+        session.events,
+        ["send:show version", "expect:regex:[>#] *$ settle=150ms"]
+    );
+    assert_eq!(variables.get_text("out"), Some("line one\nline two"));
+    assert_eq!(variables.get_text("_matched"), Some("true"));
+    assert_eq!(variables.get_text("_match"), Some("#"));
+    assert_eq!(variables.get_text("_prompt"), Some("/[>#] *$/"));
+}
+
+#[test]
+fn capture_handles_missing_echo_and_empty_output() {
+    for (before, expected) in [
+        ("line one\r\nline two\r\nhost", "line one\nline two"),
+        ("ls\r\nhost", ""),
+        ("host", ""),
+        ("", ""),
+        ("ls\r\nfile a\r\nhost", "file a"),
+    ] {
+        let mut session = SimSession::with_outcomes([outcome(before, "$")]);
+        let mut variables = Variables::default();
+        run_with(
+            "prompt: /[$] *$/\ncapture: out = ls",
+            &mut session,
+            &mut variables,
+        )
+        .unwrap();
+        assert_eq!(variables.get_text("out"), Some(expected), "{before:?}");
+    }
+}
+
+#[test]
+fn capture_only_strips_the_echo_near_the_start() {
+    let before = "a\r\nb\r\nc\r\nls\r\nhost";
+    let mut session = SimSession::with_outcomes([outcome(before, "$")]);
+    let mut variables = Variables::default();
+    run_with(
+        "prompt: /[$]$/\ncapture: out = ls",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(variables.get_text("out"), Some("a\nb\nc\nls"));
+}
+
+#[test]
+fn capture_interpolates_the_command_and_expands_lists() {
+    let mut session = SimSession::with_outcomes([outcome("x\nhost", "$")]);
+    let mut variables = Variables::default();
+    variables.insert("iface", "ge-0/0/1");
+    run_with(
+        "prompt: /[$]$/\ncapture: out = show {{iface}} {{missing|none}}",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(session.events[0], "send:show ge-0/0/1 none");
+}
+
+#[test]
+fn capture_errors_are_explicit() {
+    let mut variables = Variables::default();
+    let mut session = SimSession::with_outcomes([]);
+    let error = run_with("capture: out = ls", &mut session, &mut variables).unwrap_err();
+    assert!(error.0.contains("prompt"), "{error}");
+    assert!(session.events.is_empty());
+
+    let mut session = SimSession::with_outcomes([ExpectOutcome::timed_out()]);
+    let error = run_with(
+        "prompt: /[$]$/\ncapture: out = ls",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap_err();
+    assert!(error.0.contains("timed out"), "{error}");
+
+    let mut truncated = outcome("x\nhost", "$");
+    truncated.truncated = true;
+    let mut session = SimSession::with_outcomes([truncated]);
+    let error = run_with(
+        "prompt: /[$]$/\ncapture: out = ls",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap_err();
+    assert!(error.0.contains("buffer"), "{error}");
+
+    // Assignment rules apply to the capture target.
+    let mut guarded = Variables::default();
+    guarded.insert("host", "db");
+    guarded.mark_readonly("host");
+    let mut session = SimSession::with_outcomes([outcome("x\nhost", "$")]);
+    assert!(
+        run_with(
+            "prompt: /[$]$/\ncapture: host = ls",
+            &mut session,
+            &mut guarded
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn prompt_can_be_seeded_through_the_prompt_variable() {
+    let mut session = SimSession::with_outcomes([outcome("hi\nhost", "# ")]);
+    let mut variables = Variables::default();
+    variables.insert("_prompt", "/# $/");
+    run_with("capture: out = echo hi", &mut session, &mut variables).unwrap();
+    assert_eq!(session.events[1], "expect:regex:# $ settle=150ms");
+    assert_eq!(variables.get_text("out"), Some("hi"));
+
+    let mut variables = Variables::default();
+    variables.insert("_prompt", "/(/");
+    let mut session = SimSession::with_outcomes([]);
+    assert!(run_with("capture: out = x", &mut session, &mut variables).is_err());
+}
+
+#[test]
+fn prompt_options_set_timeout_and_settle() {
+    let mut session = SimSession::with_outcomes([outcome("x\nh", "$"), outcome("y\nh", "$")]);
+    let mut variables = Variables::default();
+    run_with(
+        "prompt: /[$]$/ settle=0ms\ncapture: a = one\nprompt: 'ready>'\ncapture: b = two",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(
+        session.events,
+        [
+            "send:one",
+            "expect:regex:[$]$",
+            "send:two",
+            "expect:literal:ready> settle=150ms"
+        ]
+    );
+    assert_eq!(variables.get_text("_prompt"), Some("'ready>'"));
+}
+
+#[test]
+fn expect_stores_output_and_match_and_sets_the_matched_flag() {
+    let mut session = SimSession::with_outcomes([outcome("whoami\r\nroot\r\nhost", "# ")]);
+    let mut variables = Variables::default();
+    run_with(
+        "send: whoami\nexpect: /# $/ capture=out match=hit",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    // `expect` does not drop the partial prompt line: only the echo.
+    assert_eq!(variables.get_text("out"), Some("root\nhost"));
+    assert_eq!(variables.get_text("hit"), Some("# "));
+    assert_eq!(variables.get_text("_matched"), Some("true"));
+    assert_eq!(variables.get_text("_match"), Some("# "));
+
+    let mut session = SimSession::with_outcomes([outcome("whoami\r\nroot\r\nhost", "# ")]);
+    let mut variables = Variables::default();
+    run_with(
+        "send: whoami\nexpect: /# $/ capture=out echo=keep",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(variables.get_text("out"), Some("whoami\nroot\nhost"));
+}
+
+#[test]
+fn timed_out_expect_with_continue_clears_the_captures_and_flags_the_miss() {
+    let mut session = SimSession::with_outcomes([ExpectOutcome::timed_out()]);
+    let mut variables = Variables::default();
+    variables.insert("out", "stale");
+    run_with(
+        "send: sudo -i\nexpect: /[Pp]assword/ timeout=3s on_timeout=continue capture=out match=hit\n\
+         if: _matched\nsend: asked\nelse\nsend: no-password\nend",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(variables.get_text("out"), Some(""));
+    assert_eq!(variables.get_text("hit"), Some(""));
+    assert_eq!(variables.get_text("_matched"), Some("false"));
+    assert_eq!(session.events.last().unwrap(), "send:no-password");
+
+    let mut session = SimSession::with_outcomes([outcome("", "Password:")]);
+    let mut variables = Variables::default();
+    run_with(
+        "send: sudo -i\nexpect: /[Pp]assword/ on_timeout=continue\nif: _matched\nsend: asked\nend",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(session.events.last().unwrap(), "send:asked");
+}
+
+#[test]
+fn an_expect_that_times_out_still_aborts_by_default() {
+    let mut session = SimSession::with_outcomes([ExpectOutcome::timed_out()]);
+    let mut variables = Variables::default();
+    let error = run_with("expect: x capture=out", &mut session, &mut variables).unwrap_err();
+    assert!(error.0.contains("timed out"));
+    assert_eq!(variables.get("out"), None);
+}
+
+#[test]
+fn expect_captures_a_truncated_output_only_when_capturing() {
+    let mut truncated = outcome("x", "#");
+    truncated.truncated = true;
+    let mut session = SimSession::with_outcomes([truncated.clone(), truncated]);
+    let mut variables = Variables::default();
+    run_with("expect: /#/", &mut session, &mut variables).unwrap();
+    assert!(run_with("expect: /#/ capture=out", &mut session, &mut variables).is_err());
+}
+
+#[test]
+fn a_secret_line_is_not_kept_for_echo_stripping() {
+    let mut session = SimSession::with_outcomes([outcome("hunter2\r\nrest\r\nhost", "$")]);
+    let hooks = SimHooks::new(Some("hunter2"));
+    let script = parse("secret: pw ask\nsend: {{pw}}\nexpect: /[$]$/ capture=out").unwrap();
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(false);
+    futures_block(run(
+        &script,
+        &mut session,
+        &hooks,
+        &mut variables,
+        &cancelled,
+    ))
+    .unwrap();
+    // The secret was sent but never remembered as "the last command", so a line
+    // that happens to equal it is not removed as an echo.
+    assert_eq!(variables.get_text("out"), Some("hunter2\nrest\nhost"));
+}
+
+#[test]
+fn captured_output_drives_functions_and_conditions() {
+    let before = "show ip interface brief\r\n\
+        Interface IP-Address OK? Method Status Protocol\r\n\
+        Gi0/1 10.0.0.1 YES manual up up\r\n\
+        Gi0/2 unassigned YES unset down down\r\n\
+        Gi0/3 unassigned YES unset down down\r\n\
+        router1";
+    let source = "prompt: /[>#] *$/\n\
+        capture: brief = show ip interface brief\n\
+        set: down = findall(brief, /^([^ ]+) +[^ ]+ +[^ ]+ +[^ ]+ +down/m)\n\
+        if: count(down) == 0\n\
+        send: none\n\
+        else\n\
+        send: down {{down}}\n\
+        end";
+    let mut session = SimSession::with_outcomes([outcome(before, "#")]);
+    let mut variables = Variables::default();
+    run_with(source, &mut session, &mut variables).unwrap();
+    assert_eq!(session.events.last().unwrap(), "send:down Gi0/2 Gi0/3");
+    assert_eq!(variables.get("down"), Some(&list(&["Gi0/2", "Gi0/3"])));
+
+    let mut session = SimSession::with_outcomes([outcome(
+        "show ip interface brief\r\nInterface IP-Address OK? Method Status Protocol\r\nrouter1",
+        "#",
+    )]);
+    let mut variables = Variables::default();
+    run_with(source, &mut session, &mut variables).unwrap();
+    assert_eq!(session.events.last().unwrap(), "send:none");
+}
+
+#[test]
+fn scope_script_renames_capture_targets_and_prompt_templates() {
+    use std::collections::HashSet;
+
+    let script = parse(
+        "prompt: '{{mode}}>'\n\
+         capture: mode = show {{mode}}\n\
+         expect: x capture=mode match=other",
+    )
+    .unwrap();
+    let declared: HashSet<&str> = ["mode"].into_iter().collect();
+    let scoped = scope_script(&script, &declared, "s.");
+    assert_eq!(
+        scoped.steps[0],
+        Step::Prompt {
+            pattern: ExpectPattern::Literal("{{s.mode}}>".into()),
+            timeout: None,
+            settle: None,
+        }
+    );
+    assert_eq!(
+        scoped.steps[1],
+        Step::Capture {
+            name: "s.mode".into(),
+            command: "show {{s.mode}}".into(),
+        }
+    );
+    let Step::Expect { capture, .. } = &scoped.steps[2] else {
+        panic!("expected expect");
+    };
+    assert_eq!(capture.before.as_deref(), Some("s.mode"));
+    assert_eq!(capture.matched.as_deref(), Some("other"));
+}
+
+#[test]
+fn output_buffer_reports_matches_spans_and_truncation() {
+    let mut buffer = OutputBuffer::new(16);
+    buffer.push("abc DEF ghi");
+    assert_eq!(
+        buffer
+            .find_span(&ExpectPattern::Regex("D.F".into()))
+            .unwrap(),
+        Some((4, 7))
+    );
+    assert_eq!(
+        buffer.find(&ExpectPattern::Literal("ghi".into())).unwrap(),
+        Some(11)
+    );
+    assert_eq!(buffer.take_prefix(7), ("abc DEF".to_string(), false));
+    assert_eq!(buffer.text(), " ghi");
+    buffer.push("0123456789abcdefXYZ");
+    let (text, truncated) = buffer.take_prefix(4);
+    assert!(truncated);
+    assert_eq!(text.len(), 4);
+    let (_, truncated) = buffer.take_prefix(1);
+    assert!(!truncated, "the flag resets after a consume");
 }

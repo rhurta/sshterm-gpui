@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use super::expr::{compile_regex_source, is_identifier};
 use super::vars::declaration_name;
-use super::{ExpectPattern, Expr, IfArm, RunnerError, Script, Step, TimeoutPolicy, parse_expr};
+use super::{
+    ExpectCapture, ExpectPattern, Expr, IfArm, RunnerError, Script, Step, TimeoutPolicy, parse_expr,
+};
 use crate::vault::scripts::ScriptVariable;
 
 /// Parse line-oriented scripts. Expect accepts optional `timeout=Ns` and `on_timeout=abort|continue`.
@@ -123,6 +125,7 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                     let (pattern_text, options) = split_expect_options(arg);
                     let mut timeout = Duration::from_secs(10);
                     let mut on_timeout = TimeoutPolicy::Abort;
+                    let mut capture = ExpectCapture::default();
                     for option in options {
                         if let Some(value) = option.strip_prefix("timeout=") {
                             timeout = parse_duration(value).ok_or_else(|| {
@@ -139,6 +142,16 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                                     )));
                                 }
                             };
+                        } else if let Some(value) = option.strip_prefix("capture=") {
+                            capture.before = Some(target_name(value).map_err(|m| line_error(&m))?);
+                        } else if let Some(value) = option.strip_prefix("match=") {
+                            capture.matched = Some(target_name(value).map_err(|m| line_error(&m))?);
+                        } else if let Some(value) = option.strip_prefix("echo=") {
+                            capture.keep_echo = match value {
+                                "keep" => true,
+                                "strip" => false,
+                                _ => return Err(line_error("echo must be keep or strip")),
+                            };
                         } else {
                             return Err(RunnerError(format!(
                                 "line {}: invalid expect option",
@@ -146,20 +159,52 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                             )));
                         }
                     }
-                    let quoted = is_quoted(pattern_text);
-                    let pattern_text = unquote(pattern_text);
-                    let pattern = match split_regex_literal(pattern_text) {
-                        Some((expr, flags)) if !quoted => {
-                            ExpectPattern::Regex(compile_regex_source(expr, flags).map_err(
-                                |_| RunnerError(format!("line {}: invalid expect regex", i + 1)),
-                            )?)
-                        }
-                        _ => ExpectPattern::Literal(pattern_text.into()),
-                    };
                     Step::Expect {
-                        pattern,
+                        pattern: parse_pattern(pattern_text).map_err(|m| line_error(&m))?,
                         timeout,
                         on_timeout,
+                        capture,
+                    }
+                }
+                "prompt" => {
+                    let (pattern_text, options) = split_expect_options(arg);
+                    if pattern_text.is_empty() {
+                        return Err(line_error("missing prompt pattern"));
+                    }
+                    let mut timeout = None;
+                    let mut settle = None;
+                    for option in options {
+                        if let Some(value) = option.strip_prefix("timeout=") {
+                            timeout = Some(
+                                parse_duration(value)
+                                    .ok_or_else(|| line_error("invalid prompt timeout"))?,
+                            );
+                        } else if let Some(value) = option.strip_prefix("settle=") {
+                            settle = Some(
+                                parse_duration(value)
+                                    .ok_or_else(|| line_error("invalid prompt settle"))?,
+                            );
+                        } else {
+                            return Err(line_error("invalid prompt option"));
+                        }
+                    }
+                    Step::Prompt {
+                        pattern: parse_pattern(pattern_text).map_err(|m| line_error(&m))?,
+                        timeout,
+                        settle,
+                    }
+                }
+                "capture" => {
+                    let Some((name, command)) = arg.split_once('=') else {
+                        return Err(line_error("expected name = command"));
+                    };
+                    let command = command.trim();
+                    if command.is_empty() {
+                        return Err(line_error("missing command"));
+                    }
+                    Step::Capture {
+                        name: target_name(name.trim()).map_err(|m| line_error(&m))?,
+                        command: command.to_string(),
                     }
                 }
                 "sleep" => Step::Sleep(parse_duration(arg).ok_or_else(|| {
@@ -213,6 +258,30 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
 }
 
 const MAX_BLOCK_DEPTH: usize = 8;
+
+/// Variable name that a script may write to (`capture=`, `match=`, `capture:`).
+fn target_name(name: &str) -> Result<String, String> {
+    if !is_identifier(name) {
+        return Err(format!("invalid variable name: {name}"));
+    }
+    if name.starts_with('_') {
+        return Err("variable names starting with _ are reserved".into());
+    }
+    Ok(name.to_string())
+}
+
+/// Pattern syntax shared by `expect` and `prompt`: quotes force literal text,
+/// `/expr/flags` is a regex and anything else is literal.
+pub(super) fn parse_pattern(text: &str) -> Result<ExpectPattern, String> {
+    let quoted = is_quoted(text);
+    let text = unquote(text);
+    match split_regex_literal(text) {
+        Some((expr, flags)) if !quoted => compile_regex_source(expr, flags)
+            .map(ExpectPattern::Regex)
+            .map_err(|_| "invalid expect regex".to_string()),
+        _ => Ok(ExpectPattern::Literal(text.into())),
+    }
+}
 
 /// An `if` block whose `end` has not been seen yet.
 struct OpenIf {

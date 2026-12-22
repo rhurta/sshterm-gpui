@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use super::vars::rewrite_template;
-use super::{ExpectPattern, IfArm, Script, Step};
+use super::{ExpectCapture, ExpectPattern, IfArm, Script, Step};
 
 /// Returns a copy of `script` where every name in `declared` is prefixed with `scope`.
 pub fn scope_script(script: &Script, declared: &HashSet<&str>, scope: &str) -> Script {
@@ -33,13 +33,29 @@ fn scope_steps(steps: &[Step], rename: &dyn Fn(&str) -> Option<String>) -> Vec<S
                 pattern,
                 timeout,
                 on_timeout,
+                capture,
             } => Step::Expect {
-                pattern: match pattern {
-                    ExpectPattern::Literal(text) => ExpectPattern::Literal(template(text)),
-                    ExpectPattern::Regex(text) => ExpectPattern::Regex(template(text)),
-                },
+                pattern: scope_pattern(pattern, &template),
                 timeout: *timeout,
                 on_timeout: *on_timeout,
+                capture: ExpectCapture {
+                    before: capture.before.as_deref().map(target),
+                    matched: capture.matched.as_deref().map(target),
+                    keep_echo: capture.keep_echo,
+                },
+            },
+            Step::Prompt {
+                pattern,
+                timeout,
+                settle,
+            } => Step::Prompt {
+                pattern: scope_pattern(pattern, &template),
+                timeout: *timeout,
+                settle: *settle,
+            },
+            Step::Capture { name, command } => Step::Capture {
+                name: target(name),
+                command: template(command),
             },
             Step::Sleep(duration) => Step::Sleep(*duration),
             Step::Confirm(prompt) => Step::Confirm(template(prompt)),
@@ -73,4 +89,11 @@ fn scope_steps(steps: &[Step], rename: &dyn Fn(&str) -> Option<String>) -> Vec<S
             },
         })
         .collect()
+}
+
+fn scope_pattern(pattern: &ExpectPattern, template: &dyn Fn(&str) -> String) -> ExpectPattern {
+    match pattern {
+        ExpectPattern::Literal(text) => ExpectPattern::Literal(template(text)),
+        ExpectPattern::Regex(text) => ExpectPattern::Regex(template(text)),
+    }
 }

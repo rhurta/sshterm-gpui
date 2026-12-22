@@ -15,7 +15,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use gpui_kit::{App, WeakEntity};
 use sshterm_core::runner::{
-    self, ExpectPattern, OutputBuffer, RunReport, RunnerError, RunnerHooks, Script, Variables,
+    self, ExpectOutcome, ExpectPattern, OutputBuffer, RunReport, RunnerError, RunnerHooks, Script,
+    Variables,
 };
 use sshterm_core::script_store::{self, ScriptsState};
 use sshterm_core::session::{SessionEvent, SessionManager, SessionReceiver};
@@ -748,7 +749,7 @@ impl PostLoginTap {
         Self {
             inner: Arc::new(PostLoginTapInner {
                 output: Mutex::new(PostLoginOutput {
-                    buffer: OutputBuffer::with_default_capacity(),
+                    buffer: OutputBuffer::new(TAP_BUFFER_CAPACITY),
                     decoder: Utf8StreamDecoder::default(),
                     closed: false,
                     close_reason: None,
@@ -842,28 +843,99 @@ impl PostLoginTap {
         pattern: &ExpectPattern,
         timeout: Duration,
     ) -> Result<WaitOutcome, String> {
+        Ok(
+            match self
+                .wait_for_outcome(pattern, timeout, Duration::ZERO)
+                .await?
+            {
+                TapWait::Matched(_) => WaitOutcome::Matched,
+                TapWait::TimedOut => WaitOutcome::TimedOut,
+                TapWait::Closed => WaitOutcome::Closed,
+            },
+        )
+    }
+
+    /// Waits for `pattern` and consumes the output up to the end of the match,
+    /// returning what came before it. With a non-zero `settle`, a match only
+    /// counts once no further output has arrived for that long, so a prompt
+    /// pattern cannot fire on a chunk that happens to end in `#` or `>`.
+    async fn wait_for_outcome(
+        &self,
+        pattern: &ExpectPattern,
+        timeout: Duration,
+        settle: Duration,
+    ) -> Result<TapWait, String> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            {
+            let found = {
                 let mut output = self
                     .inner
                     .output
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(end) = output.buffer.find(pattern).map_err(|e| e.to_string())? {
-                    output.buffer.consume_prefix(end);
-                    return Ok(WaitOutcome::Matched);
+                match output
+                    .buffer
+                    .find_span(pattern)
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(span) if settle.is_zero() => {
+                        return Ok(TapWait::Matched(take_match(&mut output.buffer, span)));
+                    }
+                    Some(_) => true,
+                    None if output.closed => return Ok(TapWait::Closed),
+                    None => false,
                 }
-                if output.closed {
-                    return Ok(WaitOutcome::Closed);
+            };
+            if found {
+                // Quiet for `settle` (or out of time): the match stands.
+                let quiet = tokio::select! {
+                    _ = self.inner.notify.notified() => false,
+                    _ = tokio::time::sleep(settle) => true,
+                    _ = tokio::time::sleep_until(deadline) => true,
+                };
+                if quiet {
+                    let mut output = self
+                        .inner
+                        .output
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(span) = output
+                        .buffer
+                        .find_span(pattern)
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(TapWait::Matched(take_match(&mut output.buffer, span)));
+                    }
                 }
+                continue;
             }
             tokio::select! {
                 _ = self.inner.notify.notified() => {}
-                _ = tokio::time::sleep_until(deadline) => return Ok(WaitOutcome::TimedOut),
+                _ = tokio::time::sleep_until(deadline) => return Ok(TapWait::TimedOut),
             }
         }
     }
+}
+
+/// Consumes the output up to the end of the match and splits it at the match start.
+fn take_match(buffer: &mut OutputBuffer, (start, end): (usize, usize)) -> ExpectOutcome {
+    let (consumed, truncated) = buffer.take_prefix(end);
+    ExpectOutcome {
+        matched: true,
+        before: consumed[..start].to_string(),
+        matched_text: consumed[start..].to_string(),
+        truncated,
+    }
+}
+
+/// Retained output per tap. Large enough for a long `show running-config`
+/// capture; a capture that outgrows it fails instead of being cut silently.
+const TAP_BUFFER_CAPACITY: usize = 1024 * 1024;
+
+enum TapWait {
+    Matched(ExpectOutcome),
+    TimedOut,
+    Closed,
 }
 
 /// Fan-out of remote session output to independent taps.
@@ -1115,7 +1187,8 @@ impl runner::Session for PostLoginSession {
         &'life0 mut self,
         pattern: &'life1 ExpectPattern,
         timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, RunnerError>> + Send + 'async_trait>>
+        settle: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<ExpectOutcome, RunnerError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -1124,13 +1197,13 @@ impl runner::Session for PostLoginSession {
         Box::pin(async move {
             match self
                 .tap
-                .wait_for(pattern, timeout)
+                .wait_for_outcome(pattern, timeout, settle)
                 .await
                 .map_err(RunnerError)?
             {
-                WaitOutcome::Matched => Ok(true),
-                WaitOutcome::TimedOut => Ok(false),
-                WaitOutcome::Closed => Err(RunnerError(match self.tap.close_reason() {
+                TapWait::Matched(outcome) => Ok(outcome),
+                TapWait::TimedOut => Ok(ExpectOutcome::timed_out()),
+                TapWait::Closed => Err(RunnerError(match self.tap.close_reason() {
                     Some(reason) => format!("session closed while waiting for expect: {reason}"),
                     None => "session closed while waiting for expect".into(),
                 })),
@@ -1645,7 +1718,7 @@ mod post_login_tests {
 
     use super::{
         LoadedPostLoginScript, PostLoginConfig, PostLoginLibraryScript, PostLoginRuntime,
-        PostLoginTap, PostLoginWriter, ViewNotices, WaitOutcome, feed_post_login_tap,
+        PostLoginTap, PostLoginWriter, TapWait, ViewNotices, WaitOutcome, feed_post_login_tap,
     };
 
     struct RecordingWriter {
@@ -2405,6 +2478,104 @@ mod post_login_tests {
             .await
             .unwrap();
         assert_eq!(outcome, WaitOutcome::Closed);
+    }
+
+    #[tokio::test]
+    async fn wait_for_outcome_returns_the_output_before_and_the_match() {
+        let tap = PostLoginTap::new();
+        tap.feed_bytes(b"show version\r\nok\r\nrouter# tail");
+        let TapWait::Matched(outcome) = tap
+            .wait_for_outcome(
+                &ExpectPattern::Regex("# ".into()),
+                Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a match");
+        };
+        assert!(outcome.matched && !outcome.truncated);
+        assert_eq!(outcome.before, "show version\r\nok\r\nrouter");
+        assert_eq!(outcome.matched_text, "# ");
+        // Only the text after the match is left for the next wait.
+        let TapWait::Matched(next) = tap
+            .wait_for_outcome(
+                &ExpectPattern::Literal("tail".into()),
+                Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a second match");
+        };
+        assert_eq!(next.before, "");
+    }
+
+    #[tokio::test]
+    async fn wait_for_outcome_with_settle_ignores_a_prompt_that_more_output_follows() {
+        let tap = PostLoginTap::new();
+        tap.feed_bytes(b"line # comment");
+        tap.feed_bytes(b"\nhost");
+        let feeder = tap.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            feeder.feed_bytes(b"> ");
+        });
+        // `[>#] *$` matches only where the output currently ends.
+        let TapWait::Matched(outcome) = tap
+            .wait_for_outcome(
+                &ExpectPattern::Regex("[>#] *$".into()),
+                Duration::from_secs(2),
+                Duration::from_millis(150),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a match");
+        };
+        assert_eq!(outcome.before, "line # comment\nhost");
+        assert_eq!(outcome.matched_text, "> ");
+    }
+
+    #[tokio::test]
+    async fn wait_for_outcome_settles_on_the_first_match_when_output_goes_quiet() {
+        let tap = PostLoginTap::new();
+        tap.feed_bytes(b"out\nhost# ");
+        let started = std::time::Instant::now();
+        let TapWait::Matched(outcome) = tap
+            .wait_for_outcome(
+                &ExpectPattern::Regex("[>#] *$".into()),
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a match");
+        };
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        assert_eq!(outcome.before, "out\nhost");
+    }
+
+    #[tokio::test]
+    async fn wait_for_outcome_reports_truncation_of_oversized_output() {
+        let tap = PostLoginTap::new();
+        tap.feed_bytes("x".repeat(1024 * 1024 + 10).as_bytes());
+        tap.feed_bytes(b"\nhost# ");
+        let TapWait::Matched(outcome) = tap
+            .wait_for_outcome(
+                &ExpectPattern::Regex("# $".into()),
+                Duration::from_secs(2),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a match");
+        };
+        assert!(outcome.truncated);
     }
 
     #[tokio::test]

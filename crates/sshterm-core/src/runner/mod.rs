@@ -9,6 +9,7 @@ use async_trait::async_trait;
 mod buffer;
 mod exec;
 mod expr;
+mod funcs;
 mod parse;
 mod scope;
 #[cfg(test)]
@@ -31,6 +32,40 @@ pub enum ExpectPattern {
     Literal(String),
     Regex(String),
 }
+/// Result of waiting for a pattern.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpectOutcome {
+    pub matched: bool,
+    /// Output received before the match. It is consumed from the session.
+    pub before: String,
+    /// The text that matched.
+    pub matched_text: String,
+    /// Output was dropped from the front of the bounded buffer, so `before` is incomplete.
+    pub truncated: bool,
+}
+impl ExpectOutcome {
+    pub fn timed_out() -> Self {
+        Self::default()
+    }
+    pub fn found(before: impl Into<String>, matched_text: impl Into<String>) -> Self {
+        Self {
+            matched: true,
+            before: before.into(),
+            matched_text: matched_text.into(),
+            truncated: false,
+        }
+    }
+}
+/// Where an `expect` stores what it received (`capture=`, `match=`, `echo=keep`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpectCapture {
+    /// Variable that receives the output before the match.
+    pub before: Option<String>,
+    /// Variable that receives the matched text.
+    pub matched: Option<String>,
+    /// Keep the echoed command line at the start of the captured output.
+    pub keep_echo: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeoutPolicy {
     Abort,
@@ -44,6 +79,18 @@ pub enum Step {
         pattern: ExpectPattern,
         timeout: Duration,
         on_timeout: TimeoutPolicy,
+        capture: ExpectCapture,
+    },
+    /// `prompt: /re/ [timeout=] [settle=]`: prompt used by `capture:`.
+    Prompt {
+        pattern: ExpectPattern,
+        timeout: Option<Duration>,
+        settle: Option<Duration>,
+    },
+    /// `capture: name = command`: sends the command and stores its output.
+    Capture {
+        name: String,
+        command: String,
     },
     Sleep(Duration),
     Confirm(String),
@@ -103,23 +150,27 @@ pub trait Session {
     async fn send(&mut self, text: &str) -> Result<(), RunnerError>;
     async fn send_raw(&mut self, text: &str) -> Result<(), RunnerError>;
     /// Wait for a pattern. Implementations own the timeout mechanism and return
-    /// `false` when the deadline expires.
+    /// an unmatched outcome when the deadline expires. On a match the output up
+    /// to the end of the match is consumed and returned. With a non-zero
+    /// `settle`, a match only counts once no further output arrives for that long.
     async fn expect(
         &mut self,
         pattern: &ExpectPattern,
         timeout: Duration,
-    ) -> Result<bool, RunnerError>;
+        settle: Duration,
+    ) -> Result<ExpectOutcome, RunnerError>;
     async fn sleep(&mut self, duration: Duration) -> Result<(), RunnerError>;
     async fn expect_cancellable(
         &mut self,
         pattern: &ExpectPattern,
         timeout: Duration,
+        settle: Duration,
         cancelled: &std::sync::atomic::AtomicBool,
-    ) -> Result<bool, RunnerError> {
+    ) -> Result<ExpectOutcome, RunnerError> {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(ExpectOutcome::timed_out());
         }
-        self.expect(pattern, timeout).await
+        self.expect(pattern, timeout, settle).await
     }
     async fn sleep_cancellable(
         &mut self,

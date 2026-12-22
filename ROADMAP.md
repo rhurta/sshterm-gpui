@@ -60,9 +60,16 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   values, an expression language and `if` / `elif` / `else` / `end` blocks. The
   literal-brace escape is now `\{{`, and `expect` uses one rule: `/expr/flags` is a regex,
   anything else is literal (the `expect_regex` alias was removed). See
-  [docs/scripting-s1.md](docs/scripting-s1.md). Output capture, text and list
-  functions (S2) and `foreach` and the other control operations (S3) are not
-  included.
+  [docs/scripting-s1.md](docs/scripting-s1.md). `foreach` and the other control
+  operations (S3) are not included.
+- **S2 — Scripting: output capture and functions (implemented).**
+  `Session::expect` now returns an `ExpectOutcome` (output before the match,
+  matched text, truncation flag) and takes a `settle` time. `expect` gains
+  `capture=`, `match=` and `echo=`; `prompt:` and `capture:` run a command and
+  store its output; `_matched`, `_match` and `_prompt` are set by the runner;
+  expressions gain 14 text and list functions. The GPUI output tap keeps 1 MiB
+  and a capture that outgrows it fails. See
+  [docs/scripting-s2.md](docs/scripting-s2.md).
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session
   adapter, post-login flow and prompt UI remain unimplemented.

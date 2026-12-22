@@ -6,6 +6,7 @@
 
 use regex::Regex;
 
+use super::funcs::{self, Arg, ArgKind};
 use super::value::{Value, parse_number};
 use super::{RunnerError, Variables};
 
@@ -41,6 +42,11 @@ pub enum Expr {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
+    /// Call of a built-in function (see `funcs`).
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,20 +312,7 @@ impl Parser {
         if let Some(Tok::Cmp(op)) = self.peek().cloned() {
             self.pos += 1;
             let right = self.parse_postfix()?;
-            if op == CmpOp::Matches {
-                if !matches!(right, Expr::Regex(_)) {
-                    return Err("matches needs a /regex/ literal".into());
-                }
-            } else if matches!(right, Expr::Regex(_)) {
-                return Err("a /regex/ literal is only allowed after matches".into());
-            }
-            if matches!(left, Expr::Regex(_)) {
-                return Err("a /regex/ literal is only allowed after matches".into());
-            }
             return Ok(Expr::Cmp(op, Box::new(left), Box::new(right)));
-        }
-        if matches!(left, Expr::Regex(_)) {
-            return Err("a /regex/ literal is only allowed after matches".into());
         }
         Ok(left)
     }
@@ -344,10 +337,36 @@ impl Parser {
             Some(Tok::Num(text)) => Ok(Expr::Number(text)),
             Some(Tok::Regex(source)) => Ok(Expr::Regex(source)),
             Some(Tok::Ident(name)) => {
-                if self.peek() == Some(&Tok::LParen) {
-                    return Err(format!("unknown function: {name}"));
+                if self.peek() != Some(&Tok::LParen) {
+                    return Ok(Expr::Var(name));
                 }
-                Ok(Expr::Var(name))
+                let Some(signature) = funcs::signature(&name) else {
+                    return Err(format!("unknown function: {name}"));
+                };
+                self.pos += 1;
+                self.enter()?;
+                let mut args = Vec::new();
+                if !self.eat(&Tok::RParen) {
+                    loop {
+                        args.push(self.parse_or()?);
+                        if self.eat(&Tok::Comma) {
+                            continue;
+                        }
+                        if self.eat(&Tok::RParen) {
+                            break;
+                        }
+                        return Err("expected , or )".into());
+                    }
+                }
+                self.depth -= 1;
+                if args.len() != signature.len() {
+                    return Err(format!(
+                        "{name} takes {} argument{}",
+                        signature.len(),
+                        if signature.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                Ok(Expr::Call { name, args })
             }
             Some(Tok::LParen) => {
                 self.enter()?;
@@ -397,7 +416,55 @@ pub fn parse_expr(source: &str) -> Result<Expr, String> {
     if parser.pos != parser.toks.len() {
         return Err("unexpected token in expression".into());
     }
+    check_regex_positions(&expr)?;
     Ok(expr)
+}
+
+/// A `/regex/` literal is only valid after `matches` or as the regex argument
+/// of a function; the regex arguments must be literals.
+fn check_regex_positions(expr: &Expr) -> Result<(), String> {
+    match expr {
+        Expr::Regex(_) => {
+            Err("a /regex/ literal is only allowed after matches or as a function argument".into())
+        }
+        Expr::Text(_) | Expr::Number(_) | Expr::Var(_) => Ok(()),
+        Expr::List(items) => items.iter().try_for_each(check_regex_positions),
+        Expr::Index(base, index) => {
+            check_regex_positions(base)?;
+            check_regex_positions(index)
+        }
+        Expr::Not(inner) => check_regex_positions(inner),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            check_regex_positions(left)?;
+            check_regex_positions(right)
+        }
+        Expr::Cmp(CmpOp::Matches, left, right) => {
+            if !matches!(**right, Expr::Regex(_)) {
+                return Err("matches needs a /regex/ literal".into());
+            }
+            check_regex_positions(left)
+        }
+        Expr::Cmp(_, left, right) => {
+            check_regex_positions(left)?;
+            check_regex_positions(right)
+        }
+        Expr::Call { name, args } => {
+            let signature = funcs::signature(name).unwrap_or(&[]);
+            for (position, (arg, kind)) in args.iter().zip(signature).enumerate() {
+                if *kind == ArgKind::Regex {
+                    if !matches!(arg, Expr::Regex(_)) {
+                        return Err(format!(
+                            "{name} needs a /regex/ literal as argument {}",
+                            position + 1
+                        ));
+                    }
+                } else {
+                    check_regex_positions(arg)?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn error(message: impl Into<String>) -> RunnerError {
@@ -454,6 +521,16 @@ pub(super) fn eval(expr: &Expr, variables: &Variables) -> Result<Value, RunnerEr
         Expr::Or(left, right) => Ok(Value::from_bool(
             eval_bool(left, variables)? || eval_bool(right, variables)?,
         )),
+        Expr::Call { name, args } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(match arg {
+                    Expr::Regex(source) => Arg::Regex(source),
+                    other => Arg::Value(eval(other, variables)?),
+                });
+            }
+            funcs::call(name, &values)
+        }
         Expr::Cmp(CmpOp::Matches, left, right) => {
             let Expr::Regex(source) = &**right else {
                 return Err(error("matches needs a /regex/ literal"));
@@ -547,6 +624,13 @@ impl Expr {
             Expr::And(left, right) => Expr::And(again(left), again(right)),
             Expr::Or(left, right) => Expr::Or(again(left), again(right)),
             Expr::Cmp(op, left, right) => Expr::Cmp(*op, again(left), again(right)),
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| arg.rewritten(rename, template))
+                    .collect(),
+            },
         }
     }
 }
