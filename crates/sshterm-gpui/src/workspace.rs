@@ -3327,11 +3327,10 @@ impl Render for Workspace {
                                         // The title bar is a native drag region on Windows:
                                         // on_click can be swallowed by the caption move loop,
                                         // so act on the press like the theme dropdown does.
-                                        .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                                            let _ =
-                                                workspace.update_in(cx, |workspace, window, cx| {
-                                                    workspace.open_tunnels(window, cx);
-                                                });
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = workspace.update(cx, |workspace, cx| {
+                                                workspace.open_tunnels(window, cx);
+                                            });
                                         }),
                                 )
                             })
