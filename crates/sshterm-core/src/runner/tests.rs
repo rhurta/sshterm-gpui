@@ -107,6 +107,10 @@ impl RunnerHooks for SimHooks {
             .push(format!("secret:{name}:{prompt}"));
         Ok(self.secret_value.clone())
     }
+
+    async fn log(&self, message: &str) {
+        self.events.lock().unwrap().push(format!("log:{message}"));
+    }
 }
 
 async fn run(
@@ -1859,4 +1863,553 @@ fn output_buffer_reports_matches_spans_and_truncation() {
     assert_eq!(text.len(), 4);
     let (_, truncated) = buffer.take_prefix(1);
     assert!(!truncated, "the flag resets after a consume");
+}
+
+// ---------------------------------------------------------------------------
+// S3: foreach, control operations, limits and untrusted values
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parses_foreach_with_and_without_an_index() {
+    let script = parse(
+        "foreach: item in ['a', 'b']\n\
+         send: {{item}}\n\
+         end\n\
+         foreach: i, line in lines(out)\n\
+         break\n\
+         end:",
+    )
+    .unwrap();
+    assert_eq!(
+        script.steps[0],
+        Step::ForEach {
+            index: None,
+            var: "item".into(),
+            source: Expr::List(vec![Expr::Text("a".into()), Expr::Text("b".into())]),
+            body: vec![Step::Send("{{item}}".into())],
+        }
+    );
+    let Step::ForEach {
+        index, var, body, ..
+    } = &script.steps[1]
+    else {
+        panic!("expected foreach");
+    };
+    assert_eq!(index.as_deref(), Some("i"));
+    assert_eq!(var, "line");
+    assert_eq!(body, &vec![Step::Break]);
+}
+
+#[test]
+fn parses_nested_blocks_and_control_operations() {
+    let script = parse(
+        "foreach: x in xs\n\
+         if: x == 'skip'\n\
+         continue\n\
+         elif: x == 'stop'\n\
+         break\n\
+         end\n\
+         log: seen {{x}}\n\
+         end\n\
+         return:\n\
+         exit\n\
+         fail: boom {{x}}\n\
+         fail:",
+    )
+    .unwrap();
+    let Step::ForEach { body, .. } = &script.steps[0] else {
+        panic!("expected foreach");
+    };
+    assert!(matches!(body[0], Step::If { .. }));
+    assert_eq!(body[1], Step::Log("seen {{x}}".into()));
+    assert_eq!(
+        script.steps[1..],
+        [
+            Step::Return,
+            Step::Exit,
+            Step::Fail("boom {{x}}".into()),
+            Step::Fail(String::new())
+        ]
+    );
+}
+
+#[test]
+fn foreach_and_control_syntax_errors_report_the_line() {
+    for (source, line, needle) in [
+        ("foreach: x", 1, "expected [index,] item in list"),
+        ("foreach: x in", 1, "expected [index,] item in list"),
+        ("foreach: in xs", 1, "expected [index,] item in list"),
+        ("foreach: , x in xs", 1, "missing variable name"),
+        (
+            "foreach: a, b, c in xs\nend",
+            1,
+            "at most an index and an item",
+        ),
+        ("foreach: a, a in xs\nend", 1, "different names"),
+        ("foreach: 1x in xs\nend", 1, "invalid variable name"),
+        ("foreach: _x in xs\nend", 1, "reserved"),
+        ("foreach: and in xs\nend", 1, "reserved word"),
+        ("foreach: x in a b\nend", 1, "unexpected token"),
+        (
+            "send: a\nforeach: x in xs\nsend: b",
+            2,
+            "foreach block is never closed",
+        ),
+        (
+            "foreach: x in xs\nif: x\nend",
+            1,
+            "foreach block is never closed",
+        ),
+        (
+            "foreach: x in xs\nelse\nend",
+            2,
+            "else inside foreach needs its own if",
+        ),
+        (
+            "foreach: x in xs\nelif: x\nend",
+            2,
+            "elif inside foreach needs its own if",
+        ),
+        ("break", 1, "only work inside foreach"),
+        ("if: 'x'\ncontinue\nend", 2, "only work inside foreach"),
+        ("foreach: x in xs\nbreak: now\nend", 2, "take no arguments"),
+        ("return: now", 1, "take no arguments"),
+        ("exit: now", 1, "take no arguments"),
+        ("log:", 1, "missing log text"),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.starts_with(&format!("line {line}:")) && error.0.contains(needle),
+            "{source:?} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn keywords_cannot_name_variables() {
+    for source in [
+        "set: in = 'a'",
+        "default: and = 'a'",
+        "append: or = 'a'",
+        "unset: not",
+        "param: contains",
+        "capture: matches = ls",
+        "expect: x capture=startswith",
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.contains("reserved word") || error.0.contains("unset needs"),
+            "{source} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn blocks_of_both_kinds_share_the_nesting_limit() {
+    let build = |depth: usize| {
+        let mut source = String::new();
+        for level in 0..depth {
+            source.push_str(if level % 2 == 0 {
+                "foreach: x in xs\n"
+            } else {
+                "if: 'x'\n"
+            });
+        }
+        source.push_str("send: deep\n");
+        for _ in 0..depth {
+            source.push_str("end\n");
+        }
+        source
+    };
+    assert!(parse(&build(8)).is_ok());
+    let error = parse(&build(9)).unwrap_err();
+    assert!(error.0.starts_with("line 9:") && error.0.contains("deeper than 8"));
+}
+
+fn run_logged(
+    source: &str,
+    variables: &mut Variables,
+) -> (Result<RunReport, RunnerError>, Vec<String>, Vec<String>) {
+    let script = parse(source).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let cancelled = AtomicBool::new(false);
+    let result = futures_block(run(&script, &mut session, &hooks, variables, &cancelled));
+    let hook_events = hooks.events.lock().unwrap().clone();
+    (result, session.events, hook_events)
+}
+
+#[test]
+fn foreach_runs_the_body_for_each_item_and_restores_the_variables() {
+    let mut variables = Variables::default();
+    variables.insert("item", "before");
+    let (result, events, _) = run_logged(
+        "foreach: i, item in ['a', 'b', 'c']\nsend: {{i}}={{item}}\nend\nsend: after {{item}}\nforeach: other in []\nsend: never\nend",
+        &mut variables,
+    );
+    result.unwrap();
+    assert_eq!(
+        events,
+        ["send:0=a", "send:1=b", "send:2=c", "send:after before"]
+    );
+    assert_eq!(variables.get_text("item"), Some("before"));
+    assert_eq!(
+        variables.get("i"),
+        None,
+        "an index that did not exist is removed"
+    );
+    assert_eq!(variables.get("other"), None);
+}
+
+#[test]
+fn foreach_needs_a_list_and_respects_the_item_limit() {
+    let mut variables = Variables::default();
+    variables.insert("text", "a\nb");
+    let (result, events, _) = run_logged("foreach: x in text\nsend: x\nend", &mut variables);
+    assert!(result.unwrap_err().0.contains("needs a list"));
+    assert!(events.is_empty());
+
+    let (result, events, _) = run_logged(
+        "foreach: x in lines(text)\nsend: {{x}}\nend",
+        &mut variables,
+    );
+    result.unwrap();
+    assert_eq!(events, ["send:a", "send:b"]);
+
+    let (result, _, _) = run_logged(
+        "foreach: n in range(1, 1000)\nsleep: 0ms\nend",
+        &mut Variables::default(),
+    );
+    result.unwrap();
+    let (result, _, _) = run_logged(
+        "foreach: n in range(1, 1001)\nsleep: 0ms\nend",
+        &mut Variables::default(),
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.0.contains("1001 items") && error.0.contains("limit is 1000"),
+        "{error}"
+    );
+}
+
+#[test]
+fn break_and_continue_act_on_the_innermost_loop() {
+    let (result, events, _) = run_logged(
+        "foreach: x in ['a', 'skip', 'b', 'stop', 'c']\n\
+         if: x == 'skip'\n\
+         continue\n\
+         end\n\
+         if: x == 'stop'\n\
+         break\n\
+         end\n\
+         send: {{x}}\n\
+         end\n\
+         send: done",
+        &mut Variables::default(),
+    );
+    result.unwrap();
+    assert_eq!(events, ["send:a", "send:b", "send:done"]);
+
+    let (result, events, _) = run_logged(
+        "foreach: x in ['1', '2']\n\
+         foreach: y in ['a', 'b', 'c']\n\
+         if: y == 'b'\n\
+         break\n\
+         end\n\
+         send: {{x}}{{y}}\n\
+         end\n\
+         send: end{{x}}\n\
+         end",
+        &mut Variables::default(),
+    );
+    result.unwrap();
+    assert_eq!(events, ["send:1a", "send:end1", "send:2a", "send:end2"]);
+}
+
+#[test]
+fn break_restores_the_loop_variables_and_the_run_continues() {
+    let mut variables = Variables::default();
+    variables.insert("x", "outer");
+    let (result, events, _) = run_logged(
+        "foreach: x in ['a', 'b']\nbreak\nend\nsend: {{x}}",
+        &mut variables,
+    );
+    result.unwrap();
+    assert_eq!(events, ["send:outer"]);
+}
+
+#[test]
+fn return_ends_only_the_current_script() {
+    let parent = parse("send: one\nrun: child\nsend: three").unwrap();
+    let child = parse(
+        "foreach: x in ['a', 'b']\nsend: child-{{x}}\nif: x == 'a'\nreturn\nend\nend\nsend: unreachable",
+    )
+    .unwrap();
+    let scripts = HashMap::from([(String::from("child"), child)]);
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let mut variables = Variables::default();
+    variables.insert("x", "kept");
+    let cancelled = AtomicBool::new(false);
+    let report = futures_block(execute(
+        &parent,
+        &scripts,
+        &mut variables,
+        &mut session,
+        &hooks,
+        &cancelled,
+    ))
+    .unwrap();
+    assert_eq!(session.events, ["send:one", "send:child-a", "send:three"]);
+    assert_eq!(variables.get_text("x"), Some("kept"));
+    assert!(report.steps.iter().all(|s| *s == StepStatus::Completed));
+
+    // At the top level `return` ends the run successfully.
+    let (result, events, _) = run_logged("send: a\nreturn\nsend: b", &mut Variables::default());
+    result.unwrap();
+    assert_eq!(events, ["send:a"]);
+}
+
+#[test]
+fn exit_ends_the_whole_run_even_from_a_nested_loop() {
+    let parent = parse("send: one\nrun: child\nsend: never").unwrap();
+    let child = parse("foreach: x in ['a']\nsend: child\nexit\nend").unwrap();
+    let scripts = HashMap::from([(String::from("child"), child)]);
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(false);
+    futures_block(execute(
+        &parent,
+        &scripts,
+        &mut variables,
+        &mut session,
+        &hooks,
+        &cancelled,
+    ))
+    .unwrap();
+    assert_eq!(session.events, ["send:one", "send:child"]);
+    assert_eq!(variables.get("x"), None);
+}
+
+#[test]
+fn fail_ends_the_run_with_the_message() {
+    let mut variables = Variables::default();
+    variables.insert("host", "db1");
+    let (result, events, _) = run_logged(
+        "send: a\nfail: no route to {{host}}\nsend: b",
+        &mut variables,
+    );
+    assert_eq!(result.unwrap_err().0, "no route to db1");
+    assert_eq!(events, ["send:a"]);
+
+    let (result, _, _) = run_logged("fail:", &mut Variables::default());
+    assert_eq!(result.unwrap_err().0, "script failed");
+
+    let mut secrets = Variables::default();
+    secrets.insert("pw", "classified");
+    secrets.protect("pw");
+    let (result, _, _) = run_logged("fail: {{pw}}", &mut secrets);
+    assert!(!result.unwrap_err().0.contains("classified"));
+}
+
+#[test]
+fn log_reaches_the_hooks_and_the_report_in_order() {
+    let mut variables = Variables::default();
+    let (result, events, hook_events) = run_logged(
+        "foreach: i, x in ['a', 'b']\nlog: {{i}}:{{x}}\nsend: s{{i}}\nend",
+        &mut variables,
+    );
+    let report = result.unwrap();
+    assert_eq!(report.logs, ["0:a", "1:b"]);
+    assert_eq!(hook_events, ["log:0:a", "log:1:b"]);
+    assert_eq!(events, ["send:s0", "send:s1"]);
+
+    let mut secrets = Variables::default();
+    secrets.insert("pw", "classified");
+    secrets.protect("pw");
+    let (result, _, hook_events) = run_logged("log: {{pw}}", &mut secrets);
+    assert!(result.is_err());
+    assert!(hook_events.is_empty());
+}
+
+#[test]
+fn the_step_limit_stops_runaway_loops() {
+    let (result, _, _) = run_logged(
+        "foreach: a in range(1, 200)\nforeach: b in range(1, 200)\nlog: x\nend\nend",
+        &mut Variables::default(),
+    );
+    let error = result.unwrap_err();
+    assert!(error.0.contains("limit of 20000 steps"), "{error}");
+}
+
+#[test]
+fn lists_are_limited_to_ten_thousand_items() {
+    let mut variables = Variables::default();
+    let (result, _, _) = run_logged("set: big = range(1, 10000)", &mut variables);
+    result.unwrap();
+    assert_eq!(variables.get_text("big"), None);
+    let (result, _, _) = run_logged("append: big = 'x'", &mut variables);
+    assert!(result.unwrap_err().0.contains("10000 items"));
+
+    let mut variables = Variables::default();
+    variables.insert("csv", ",".repeat(10_000));
+    let (result, _, _) = run_logged("set: parts = split(csv, ',')", &mut variables);
+    assert!(result.unwrap_err().0.contains("10000 items"));
+}
+
+#[test]
+fn captured_text_with_control_characters_cannot_be_sent_back() {
+    let mut session = SimSession::with_outcomes([outcome("ls\r\nfile a\r\nfile b\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    let error = run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nsend: rm {{out}}",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap_err();
+    assert!(error.0.contains("control characters"), "{error}");
+    assert_eq!(
+        session.events,
+        ["send:ls", "expect:regex:[$]$ settle=150ms"]
+    );
+    assert!(variables.is_untrusted("out"));
+}
+
+#[test]
+fn single_lines_without_control_characters_can_be_sent() {
+    let mut session =
+        SimSession::with_outcomes([outcome("ls\r\nfile a\tb\r\nfile c\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nforeach: name in lines(out)\nsend: cat {{name}}\nend",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(
+        session.events[2..],
+        ["send:cat file a\tb", "send:cat file c"]
+    );
+}
+
+#[test]
+fn a_control_character_inside_one_line_is_still_rejected() {
+    let mut session = SimSession::with_outcomes([outcome("ls\r\nbad\u{8}name\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    let error = run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nforeach: name in lines(out)\nsend: cat {{name}}\nend",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap_err();
+    assert!(error.0.contains("name has control characters"), "{error}");
+    assert_eq!(session.events.len(), 2, "nothing was sent for the bad line");
+}
+
+#[test]
+fn untrusted_values_stay_marked_through_derived_variables() {
+    let mut session = SimSession::with_outcomes([outcome("ls\r\na\r\nb\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    // The capture is multi-line, so every value derived from it must be rejected
+    // when sent whole; a clean assignment clears the mark.
+    for derived in [
+        "set: copy = out",
+        "set: copy = 'x{{out}}'",
+        "set: copy = upper(out)",
+        "set: copy = [out]\nset: copy = join(copy, ',')",
+        "default: copy = out",
+        "append: copy = out",
+        "set: copy = trim(shq(out))",
+    ] {
+        let mut session = SimSession::with_outcomes([outcome("ls\r\na\r\nb\r\nhost", "$")]);
+        let mut variables = Variables::default();
+        let source =
+            format!("prompt: /[$]$/\ncapture: out = ls\n{derived}\nsend: echo {{{{copy}}}}");
+        let error = run_with(&source, &mut session, &mut variables).unwrap_err();
+        assert!(error.0.contains("control characters"), "{derived}: {error}");
+    }
+    run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nset: copy = out\nset: copy = 'clean'\nsend: echo {{copy}}",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(session.events.last().unwrap(), "send:echo clean");
+    assert!(!variables.is_untrusted("copy"));
+}
+
+#[test]
+fn untrusted_checks_cover_capture_commands_send_raw_and_expect_captures() {
+    let multi = "ls\r\na\r\nb\r\nhost";
+    for source in [
+        "prompt: /[$]$/\ncapture: out = ls\ncapture: again = cat {{out}}",
+        "prompt: /[$]$/\ncapture: out = ls\nsend_raw: {{out}}",
+        "send: ls\nexpect: /[$]$/ capture=out\nsend: {{out}}",
+        "send: ls\nexpect: /[$]$/ match=hit\nsend: {{_match|none}}x",
+    ] {
+        let mut session = SimSession::with_outcomes([outcome(multi, "$\n"), outcome(multi, "$")]);
+        let mut variables = Variables::default();
+        let result = run_with(source, &mut session, &mut variables);
+        assert!(
+            result.unwrap_err().0.contains("control characters"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn local_messages_may_show_untrusted_values() {
+    let mut session = SimSession::with_outcomes([outcome("ls\r\na\r\nb\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    let report = run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nlog: got {{out}}\nconfirm: ok {{out}}",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(report.logs, ["got a\nb"]);
+}
+
+#[test]
+fn loop_variables_inherit_the_mark_of_their_source() {
+    let mut session = SimSession::with_outcomes([outcome("ls\r\nok\r\nhost", "$")]);
+    let mut variables = Variables::default();
+    variables.insert("k", "v");
+    run_with(
+        "prompt: /[$]$/\ncapture: out = ls\nforeach: line in lines(out)\nset: seen = line\nend\nforeach: k in ['a']\nset: clean = k\nend",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert!(variables.is_untrusted("seen"));
+    assert!(!variables.is_untrusted("clean"));
+    assert!(
+        !variables.is_untrusted("line"),
+        "the loop variable is restored"
+    );
+    assert_eq!(variables.get_text("k"), Some("v"));
+}
+
+#[test]
+fn scope_script_renames_loops_and_messages() {
+    use std::collections::HashSet;
+
+    let script =
+        parse("foreach: i, mode in modes\nlog: {{mode}} {{other}}\nfail: bad {{mode}}\nend")
+            .unwrap();
+    let declared: HashSet<&str> = ["mode", "modes"].into_iter().collect();
+    let scoped = scope_script(&script, &declared, "s.");
+    assert_eq!(
+        scoped.steps[0],
+        Step::ForEach {
+            index: Some("i".into()),
+            var: "s.mode".into(),
+            source: Expr::Var("s.modes".into()),
+            body: vec![
+                Step::Log("{{s.mode}} {{other}}".into()),
+                Step::Fail("bad {{s.mode}}".into()),
+            ],
+        }
+    );
 }

@@ -2335,6 +2335,7 @@ mod tests {
                     sshterm_core::runner::StepStatus::Completed,
                     sshterm_core::runner::StepStatus::Completed,
                 ],
+                ..Default::default()
             }),
         );
         assert!(!done.error);

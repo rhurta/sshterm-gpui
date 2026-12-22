@@ -116,6 +116,23 @@ pub enum Step {
         name: String,
         expr: Expr,
     },
+    /// `foreach: [index,] item in list` ... `end`
+    ForEach {
+        index: Option<String>,
+        var: String,
+        source: Expr,
+        body: Vec<Step>,
+    },
+    /// `break` and `continue` apply to the innermost `foreach`.
+    Break,
+    Continue,
+    /// `return` ends the current script; `exit` ends the whole run.
+    Return,
+    Exit,
+    /// `fail: message` ends the run with an error.
+    Fail(String),
+    /// `log: text` writes a line to the run log.
+    Log(String),
     /// `if` / `elif` / `else` / `end`. Only the first arm whose condition is
     /// true runs; `otherwise` runs when none is.
     If {
@@ -188,6 +205,9 @@ pub trait Session {
 pub trait RunnerHooks: Send + Sync {
     async fn confirm(&self, prompt: &str) -> Result<bool, RunnerError>;
     async fn secret(&self, name: &str, prompt: &str) -> Result<Option<String>, RunnerError>;
+    /// Receives each line written by `log:` while the script runs. The lines are
+    /// also collected in `RunReport::logs`.
+    async fn log(&self, _message: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +216,9 @@ pub enum StepStatus {
     Cancelled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunReport {
     pub steps: Vec<StepStatus>,
+    /// Lines written by `log:`, in order.
+    pub logs: Vec<String>,
 }

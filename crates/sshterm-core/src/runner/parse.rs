@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::expr::{compile_regex_source, is_identifier};
+use super::expr::{compile_regex_source, is_identifier, is_keyword};
 use super::vars::declaration_name;
 use super::{
     ExpectCapture, ExpectPattern, Expr, IfArm, RunnerError, Script, Step, TimeoutPolicy, parse_expr,
@@ -11,7 +11,7 @@ use crate::vault::scripts::ScriptVariable;
 pub fn parse(source: &str) -> Result<Script, RunnerError> {
     let mut current: Vec<Step> = Vec::new();
     let mut params: Vec<ScriptVariable> = Vec::new();
-    let mut open: Vec<OpenIf> = Vec::new();
+    let mut open: Vec<OpenBlock> = Vec::new();
     for (i, line) in source.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -20,7 +20,13 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
         let line_error = |message: &str| RunnerError(format!("line {}: {message}", i + 1));
         let (op, arg) = match line.split_once(':') {
             Some((op, arg)) => (op.trim(), arg.trim()),
-            None if matches!(line, "else" | "end") => (line, ""),
+            None if matches!(
+                line,
+                "else" | "end" | "break" | "continue" | "return" | "exit"
+            ) =>
+            {
+                (line, "")
+            }
             None => return Err(line_error("expected operation:")),
         };
         match op {
@@ -43,20 +49,38 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                     return Err(line_error("blocks are nested deeper than 8"));
                 }
                 let condition = parse_condition(arg).map_err(|m| line_error(&m))?;
-                open.push(OpenIf {
+                open.push(OpenBlock::If(OpenIf {
                     line: i + 1,
                     arms: Vec::new(),
                     pending: Some(condition),
                     in_else: false,
+                    saved: std::mem::take(&mut current),
+                }));
+                continue;
+            }
+            "foreach" => {
+                if open.len() >= MAX_BLOCK_DEPTH {
+                    return Err(line_error("blocks are nested deeper than 8"));
+                }
+                let (index, var, source) = parse_foreach(arg).map_err(|m| line_error(&m))?;
+                open.push(OpenBlock::ForEach {
+                    line: i + 1,
+                    index,
+                    var,
+                    source,
                     saved: std::mem::take(&mut current),
                 });
                 continue;
             }
             "elif" => {
                 let condition = parse_condition(arg).map_err(|m| line_error(&m))?;
-                let top = open
-                    .last_mut()
-                    .ok_or_else(|| line_error("elif without a matching if"))?;
+                let top = match open.last_mut() {
+                    Some(OpenBlock::If(top)) => top,
+                    Some(OpenBlock::ForEach { .. }) => {
+                        return Err(line_error("elif inside foreach needs its own if"));
+                    }
+                    None => return Err(line_error("elif without a matching if")),
+                };
                 if top.in_else {
                     return Err(line_error("elif after else"));
                 }
@@ -74,9 +98,13 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                 if !arg.is_empty() {
                     return Err(line_error("else takes no arguments"));
                 }
-                let top = open
-                    .last_mut()
-                    .ok_or_else(|| line_error("else without a matching if"))?;
+                let top = match open.last_mut() {
+                    Some(OpenBlock::If(top)) => top,
+                    Some(OpenBlock::ForEach { .. }) => {
+                        return Err(line_error("else inside foreach needs its own if"));
+                    }
+                    None => return Err(line_error("else without a matching if")),
+                };
                 if top.in_else {
                     return Err(line_error("duplicate else"));
                 }
@@ -95,24 +123,43 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                 if !arg.is_empty() {
                     return Err(line_error("end takes no arguments"));
                 }
-                let mut top = open
+                match open
                     .pop()
-                    .ok_or_else(|| line_error("end without a matching if"))?;
-                let body = std::mem::replace(&mut current, std::mem::take(&mut top.saved));
-                let otherwise = if top.in_else {
-                    Some(body)
-                } else {
-                    let condition = top
-                        .pending
-                        .take()
-                        .ok_or_else(|| line_error("internal parser state"))?;
-                    top.arms.push(IfArm { condition, body });
-                    None
-                };
-                current.push(Step::If {
-                    arms: top.arms,
-                    otherwise,
-                });
+                    .ok_or_else(|| line_error("end without a matching if or foreach"))?
+                {
+                    OpenBlock::If(mut top) => {
+                        let body = std::mem::replace(&mut current, std::mem::take(&mut top.saved));
+                        let otherwise = if top.in_else {
+                            Some(body)
+                        } else {
+                            let condition = top
+                                .pending
+                                .take()
+                                .ok_or_else(|| line_error("internal parser state"))?;
+                            top.arms.push(IfArm { condition, body });
+                            None
+                        };
+                        current.push(Step::If {
+                            arms: top.arms,
+                            otherwise,
+                        });
+                    }
+                    OpenBlock::ForEach {
+                        index,
+                        var,
+                        source,
+                        saved,
+                        ..
+                    } => {
+                        let body = std::mem::replace(&mut current, saved);
+                        current.push(Step::ForEach {
+                            index,
+                            var,
+                            source,
+                            body,
+                        });
+                    }
+                }
                 continue;
             }
             _ => {}
@@ -236,19 +283,55 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                     }
                 }
                 "unset" => {
-                    if !is_identifier(arg) || arg.starts_with('_') {
+                    if !is_identifier(arg) || arg.starts_with('_') || is_keyword(arg) {
                         return Err(line_error("unset needs a variable name"));
                     }
                     Step::Unset(arg.into())
+                }
+                "break" | "continue" => {
+                    if !arg.is_empty() {
+                        return Err(line_error("break and continue take no arguments"));
+                    }
+                    if !open
+                        .iter()
+                        .any(|block| matches!(block, OpenBlock::ForEach { .. }))
+                    {
+                        return Err(line_error("break and continue only work inside foreach"));
+                    }
+                    if op == "break" {
+                        Step::Break
+                    } else {
+                        Step::Continue
+                    }
+                }
+                "return" | "exit" => {
+                    if !arg.is_empty() {
+                        return Err(line_error("return and exit take no arguments"));
+                    }
+                    if op == "return" {
+                        Step::Return
+                    } else {
+                        Step::Exit
+                    }
+                }
+                "fail" => Step::Fail(arg.into()),
+                "log" => {
+                    if arg.is_empty() {
+                        return Err(line_error("missing log text"));
+                    }
+                    Step::Log(arg.into())
                 }
                 _ => return Err(RunnerError(format!("line {}: unknown operation", i + 1))),
             };
         current.push(step);
     }
     if let Some(unclosed) = open.last() {
+        let (kind, line) = match unclosed {
+            OpenBlock::If(block) => ("if", block.line),
+            OpenBlock::ForEach { line, .. } => ("foreach", *line),
+        };
         return Err(RunnerError(format!(
-            "line {}: if block is never closed with end",
-            unclosed.line
+            "line {line}: {kind} block is never closed with end"
         )));
     }
     Ok(Script {
@@ -264,10 +347,53 @@ fn target_name(name: &str) -> Result<String, String> {
     if !is_identifier(name) {
         return Err(format!("invalid variable name: {name}"));
     }
+    check_not_reserved(name)?;
+    Ok(name.to_string())
+}
+
+/// Names starting with `_` belong to the runner and expression keywords cannot
+/// be referenced, so neither can be written by a script.
+fn check_not_reserved(name: &str) -> Result<(), String> {
     if name.starts_with('_') {
         return Err("variable names starting with _ are reserved".into());
     }
-    Ok(name.to_string())
+    if is_keyword(name) {
+        return Err(format!("{name} is a reserved word"));
+    }
+    Ok(())
+}
+
+/// Parses `[index,] item in list` for `foreach`.
+fn parse_foreach(arg: &str) -> Result<(Option<String>, String, Expr), String> {
+    let Some(at) = arg.find(" in ") else {
+        return Err("expected [index,] item in list".into());
+    };
+    let names: Vec<&str> = arg[..at].split(',').map(str::trim).collect();
+    let source = arg[at + 4..].trim();
+    if names.len() > 2 {
+        return Err("foreach takes at most an index and an item name".into());
+    }
+    for name in &names {
+        if name.is_empty() {
+            return Err("missing variable name".into());
+        }
+        if !is_identifier(name) {
+            return Err(format!("invalid variable name: {name}"));
+        }
+        check_not_reserved(name)?;
+    }
+    if names.len() == 2 && names[0] == names[1] {
+        return Err("the index and the item need different names".into());
+    }
+    if source.is_empty() {
+        return Err("missing list".into());
+    }
+    let (index, var) = match names.as_slice() {
+        [item] => (None, (*item).to_string()),
+        [index, item] => (Some((*index).to_string()), (*item).to_string()),
+        _ => return Err("expected [index,] item in list".into()),
+    };
+    Ok((index, var, parse_expr(source)?))
 }
 
 /// Pattern syntax shared by `expect` and `prompt`: quotes force literal text,
@@ -281,6 +407,19 @@ pub(super) fn parse_pattern(text: &str) -> Result<ExpectPattern, String> {
             .map_err(|_| "invalid expect regex".to_string()),
         _ => Ok(ExpectPattern::Literal(text.into())),
     }
+}
+
+/// A block whose `end` has not been seen yet.
+enum OpenBlock {
+    If(OpenIf),
+    ForEach {
+        line: usize,
+        index: Option<String>,
+        var: String,
+        source: Expr,
+        /// Steps collected before the block opened.
+        saved: Vec<Step>,
+    },
 }
 
 /// An `if` block whose `end` has not been seen yet.
@@ -313,9 +452,7 @@ fn parse_assignment(arg: &str) -> Result<(String, Expr), String> {
     if !is_identifier(name) {
         return Err(format!("invalid variable name: {name}"));
     }
-    if name.starts_with('_') {
-        return Err("variable names starting with _ are reserved".into());
-    }
+    check_not_reserved(name)?;
     let rest = arg[eq + 1..].trim();
     if rest.starts_with('=') {
         return Err("expected name = expression".into());
@@ -367,9 +504,7 @@ fn parse_param(arg: &str) -> Result<ScriptVariable, String> {
     if !is_identifier(name) {
         return Err(format!("invalid variable name: {name}"));
     }
-    if name.starts_with('_') {
-        return Err("variable names starting with _ are reserved".into());
-    }
+    check_not_reserved(name)?;
     let mut default: Option<String> = None;
     let mut choices: Option<Vec<String>> = None;
     let mut label = String::new();

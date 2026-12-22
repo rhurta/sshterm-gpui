@@ -100,9 +100,8 @@ end
 - `runner::scope_script` also renames `capture=` / `match=` targets, `capture:` targets and `prompt:` /
   `capture:` templates of a nested script.
 - Captured text comes from the remote host. S3 adds the checks that stop control characters in captured
-  values from being sent back as commands.
+  values from being sent back as commands (see [scripting-s3.md](scripting-s3.md)).
 
 ## Not in S2
 
-`foreach`, `break`, `continue`, `return`, `exit`, `fail`, `log` and the execution limits (S3), and the
-editor support (S4).
+Loops, the control operations and the execution limits arrive in [S3](scripting-s3.md); editor support is S4.

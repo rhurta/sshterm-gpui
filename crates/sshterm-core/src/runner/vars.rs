@@ -12,6 +12,27 @@ pub struct Variables {
     pub(super) values: HashMap<String, Value>,
     protected: Vec<String>,
     readonly: HashSet<String>,
+    /// Names whose value came from remote output (see `mark_untrusted`).
+    untrusted: HashSet<String>,
+}
+
+/// Most items a list variable may hold.
+pub(super) const MAX_LIST_ITEMS: usize = 10_000;
+
+/// True for characters that must never be sent to a remote shell from captured
+/// text: every control character except the tab (newline, carriage return,
+/// ESC, backspace, DEL, ...).
+fn has_control_characters(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() && c != '\t')
+}
+
+fn check_list_size(value: &Value) -> Result<(), RunnerError> {
+    match value {
+        Value::List(items) if items.len() > MAX_LIST_ITEMS => Err(RunnerError(format!(
+            "a list cannot have more than {MAX_LIST_ITEMS} items"
+        ))),
+        _ => Ok(()),
+    }
 }
 impl fmt::Debug for Variables {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,15 +79,43 @@ impl Variables {
         }
         Ok(())
     }
-    /// `set:` semantics.
+    /// `set:` semantics. The new value is trusted until `mark_untrusted` says otherwise.
     pub fn assign(&mut self, name: &str, value: Value) -> Result<(), RunnerError> {
         self.check_assignable(name)?;
+        check_list_size(&value)?;
+        self.untrusted.remove(name);
         self.values.insert(name.to_string(), value);
         Ok(())
+    }
+    /// Marks a variable as holding text that came from the remote host. Such a
+    /// value cannot be sent back as part of a command if it has control characters.
+    pub fn mark_untrusted(&mut self, name: impl Into<String>) {
+        self.untrusted.insert(name.into());
+    }
+    pub fn is_untrusted(&self, name: &str) -> bool {
+        self.untrusted.contains(name)
+    }
+    /// Puts back a value (or removes it) and its trust flag, bypassing the
+    /// assignment rules. Used to restore loop variables.
+    pub(super) fn restore(&mut self, name: &str, previous: Option<Value>, untrusted: bool) {
+        match previous {
+            Some(value) => {
+                self.values.insert(name.to_string(), value);
+            }
+            None => {
+                self.values.remove(name);
+            }
+        }
+        if untrusted {
+            self.untrusted.insert(name.to_string());
+        } else {
+            self.untrusted.remove(name);
+        }
     }
     /// `unset:` semantics. Removing a missing variable is not an error.
     pub fn unset(&mut self, name: &str) -> Result<(), RunnerError> {
         self.check_assignable(name)?;
+        self.untrusted.remove(name);
         self.values.remove(name);
         Ok(())
     }
@@ -78,7 +127,14 @@ impl Variables {
                 self.values
                     .insert(name.to_string(), Value::List(vec![item]));
             }
-            Some(Value::List(items)) => items.push(item),
+            Some(Value::List(items)) => {
+                if items.len() >= MAX_LIST_ITEMS {
+                    return Err(RunnerError(format!(
+                        "a list cannot have more than {MAX_LIST_ITEMS} items"
+                    )));
+                }
+                items.push(item);
+            }
             Some(Value::Text(_)) => {
                 return Err(RunnerError(format!(
                     "cannot append to a text variable: {name}"
@@ -107,13 +163,25 @@ impl Variables {
             self.protected.push(n)
         }
     }
+    /// Interpolation for text that stays local (messages, patterns, expressions).
     pub fn interpolate(&self, input: &str) -> Result<String, RunnerError> {
-        self.interpolate_inner(input, false)
+        self.interpolate_inner(input, false, false)
     }
+    /// Interpolation for text sent to the remote host: secrets are allowed and
+    /// untrusted values must not carry control characters.
     pub(super) fn interpolate_outbound(&self, input: &str) -> Result<String, RunnerError> {
-        self.interpolate_inner(input, true)
+        self.interpolate_inner(input, true, true)
     }
-    fn interpolate_inner(&self, input: &str, allow_protected: bool) -> Result<String, RunnerError> {
+    /// Like `interpolate_outbound` but for commands that cannot carry secrets.
+    pub(super) fn interpolate_command(&self, input: &str) -> Result<String, RunnerError> {
+        self.interpolate_inner(input, false, true)
+    }
+    fn interpolate_inner(
+        &self,
+        input: &str,
+        allow_protected: bool,
+        reject_control: bool,
+    ) -> Result<String, RunnerError> {
         let mut out = String::new();
         let mut rest = input;
         while let Some(i) = rest.find("{{") {
@@ -141,7 +209,18 @@ impl Variables {
                 ));
             }
             match self.values.get(name) {
-                Some(v) => out.push_str(&v.joined()),
+                Some(v) => {
+                    let text = v.joined();
+                    if reject_control
+                        && self.untrusted.contains(name)
+                        && has_control_characters(&text)
+                    {
+                        return Err(RunnerError(format!(
+                            "the value of {name} has control characters and cannot be sent"
+                        )));
+                    }
+                    out.push_str(&text);
+                }
                 None => match default {
                     Some(v) => out.push_str(v),
                     None => return Err(RunnerError(format!("missing variable: {name}"))),
@@ -224,6 +303,7 @@ pub fn resolve_variables(
             .collect(),
         protected,
         readonly: predefined.keys().cloned().collect(),
+        untrusted: HashSet::new(),
     })
 }
 
@@ -297,4 +377,24 @@ pub(super) fn rewrite_template(input: &str, rename: &dyn Fn(&str) -> Option<Stri
     }
     out.push_str(rest);
     out
+}
+
+/// Variable names a template refers to (`{{name}}` and `{{name|default}}`).
+pub(super) fn template_names(input: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        let before = &rest[..start];
+        rest = &rest[start + 2..];
+        if before.ends_with('\\') {
+            continue;
+        }
+        let Some(end) = rest.find("}}") else {
+            break;
+        };
+        let token = &rest[..end];
+        rest = &rest[end + 2..];
+        names.push(token.split('|').next().unwrap_or(token).trim().to_string());
+    }
+    names
 }

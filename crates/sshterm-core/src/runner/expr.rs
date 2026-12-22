@@ -8,6 +8,7 @@ use regex::Regex;
 
 use super::funcs::{self, Arg, ArgKind};
 use super::value::{Value, parse_number};
+use super::vars::template_names;
 use super::{RunnerError, Variables};
 
 const MAX_NESTING: usize = 32;
@@ -82,6 +83,14 @@ pub(super) fn compile_regex_source(expr: &str, flags: &str) -> Result<String, St
     };
     Regex::new(&source).map_err(|_| "invalid regex".to_string())?;
     Ok(source)
+}
+
+/// Words the expression language reserves; they cannot name a variable.
+pub(super) fn is_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "and" | "or" | "not" | "contains" | "startswith" | "endswith" | "matches" | "in"
+    )
 }
 
 pub(super) fn is_identifier(text: &str) -> bool {
@@ -600,7 +609,35 @@ fn compare(op: CmpOp, left: &Value, right: &Value) -> Result<bool, RunnerError> 
     }
 }
 
+/// True when the expression reads a variable that holds remote text.
+pub(super) fn is_untrusted_expr(expr: &Expr, variables: &Variables) -> bool {
+    let mut names = Vec::new();
+    expr.references(&mut names);
+    names.iter().any(|name| variables.is_untrusted(name))
+}
+
 impl Expr {
+    /// Names of the variables the expression reads, including those inside
+    /// text templates.
+    pub(super) fn references(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::Text(text) => out.extend(template_names(text)),
+            Expr::Var(name) => out.push(name.clone()),
+            Expr::Number(_) | Expr::Regex(_) => {}
+            Expr::List(items) => items.iter().for_each(|item| item.references(out)),
+            Expr::Index(base, index) => {
+                base.references(out);
+                index.references(out);
+            }
+            Expr::Not(inner) => inner.references(out),
+            Expr::And(left, right) | Expr::Or(left, right) | Expr::Cmp(_, left, right) => {
+                left.references(out);
+                right.references(out);
+            }
+            Expr::Call { args, .. } => args.iter().for_each(|arg| arg.references(out)),
+        }
+    }
+
     /// Copy of the expression with variable names renamed and text templates
     /// rewritten. Used to move a script's declared variables into a nested scope.
     pub(super) fn rewritten(

@@ -25,7 +25,7 @@ Unknown operations and malformed lines fail parsing. Only `expect` strips surrou
 `execute<S: Session + Send, H: RunnerHooks>(script, scripts, variables, session, hooks, cancelled) -> Result<RunReport, RunnerError>` is async. It walks the steps in order against a caller-provided `Session` and `RunnerHooks`, using `scripts: &HashMap<String, Script>` for `run` steps and `cancelled: &AtomicBool` for cooperative cancellation.
 
 - `Session` is an async trait with `send`, `send_raw`, `expect(&ExpectPattern, Duration, Duration) -> Result<ExpectOutcome, RunnerError>` (timeout and settle, since S2), and `sleep`. The implementation owns timeout mechanics for `expect` and returns an unmatched outcome when the deadline expires; on a match it returns the output before the match and the matched text. Default `expect_cancellable` and `sleep_cancellable` methods check the cancellation flag before delegating and can be overridden by a session implementation.
-- `RunnerHooks` supplies async `confirm(prompt) -> Result<bool, RunnerError>` and `secret(name, prompt) -> Result<Option<String>, RunnerError>`.
+- `RunnerHooks` supplies async `confirm(prompt) -> Result<bool, RunnerError>` and `secret(name, prompt) -> Result<Option<String>, RunnerError>`, plus an optional `log(message)` (default: ignore) that receives the `log:` lines as they are written.
 - `Send`/`SendRaw` expand outbound text and call the matching session method. Outbound interpolation allows protected values.
 - `Expect` expands the pattern with general interpolation (protected values rejected), then calls `session.expect_cancellable`. A `false` result under `TimeoutPolicy::Abort` returns `RunnerError("expect timed out")`; under `Continue` execution proceeds to the next step. Matching and timeout enforcement remain session responsibilities.
 - `Sleep` calls `session.sleep_cancellable`.
@@ -35,7 +35,7 @@ Unknown operations and malformed lines fail parsing. Only `expect` strips surrou
 - Steps append `StepStatus::Completed` to `RunReport::steps` in execution order; a `Run` step's completion is appended after its nested script finishes. Errors return early without recording the failing step as completed.
 - Cancellation is checked before every step and again immediately after each non-`Run` step finishes. If the flag is set before a step, `execute` returns `Ok(RunReport)` with a final `StepStatus::Cancelled` and runs nothing further. If the flag is set while a step is running, that step may finish and be recorded as `Completed` before `Cancelled` is appended. `Send`, `SendRaw`, `Confirm`, and `Secret` have no in-flight cancellation mechanism. Default `expect_cancellable`/`sleep_cancellable` observe the flag only before starting their operation; sessions may override them to poll during waits. Cancellation is therefore cooperative, not preemptive. A default-session expect that short-circuits on cancellation returns `false`, which can surface as `expect timed out` under `Abort`.
 
-`RunReport` contains only step statuses. There are no loops, output capture, or logging in `execute`; conditionals and variable assignment arrived with S1 (see [scripting-s1.md](scripting-s1.md)).
+`RunReport` holds the step statuses and, since S3, the lines written by `log:`. Conditionals and variable assignment arrived with S1, output capture with S2 and loops with S3 (see [scripting-s1.md](scripting-s1.md), [scripting-s2.md](scripting-s2.md) and [scripting-s3.md](scripting-s3.md)).
 
 ## Variables and secret handling
 

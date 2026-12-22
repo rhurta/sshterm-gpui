@@ -70,6 +70,14 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   expressions gain 14 text and list functions. The GPUI output tap keeps 1 MiB
   and a capture that outgrows it fails. See
   [docs/scripting-s2.md](docs/scripting-s2.md).
+- **S3 — Scripting: loops, control operations and limits (implemented).**
+  `foreach: [i,] item in list` with `break` and `continue`, `return`, `exit`,
+  `fail:` and `log:` (delivered through `RunnerHooks::log` and
+  `RunReport::logs`). Runs are bounded: 1000 items per loop, 20000 steps, 10000
+  items per list. Values that came from remote output are tracked, and sending
+  one that contains control characters (as `send:`, `send_raw:` or a `capture:`
+  command) is refused. See [docs/scripting-s3.md](docs/scripting-s3.md). The
+  editor support and the progress panel (S4) are not included.
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session
   adapter, post-login flow and prompt UI remain unimplemented.

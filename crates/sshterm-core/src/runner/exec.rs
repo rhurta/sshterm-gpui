@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::expr::{eval, eval_bool};
+use super::expr::{eval, eval_bool, is_untrusted_expr};
 use super::parse::parse_pattern;
 use super::{
     ExpectCapture, ExpectOutcome, ExpectPattern, RunReport, RunnerError, RunnerHooks, Script,
@@ -62,6 +62,7 @@ fn record_outcome(
 ) -> Result<(), RunnerError> {
     variables.insert("_matched", if outcome.matched { "true" } else { "false" });
     variables.insert("_match", outcome.matched_text.clone());
+    variables.mark_untrusted("_match");
     if let Some(name) = &capture.before {
         let text = if outcome.matched {
             if outcome.truncated {
@@ -79,9 +80,105 @@ fn record_outcome(
             String::new()
         };
         variables.assign(name, Value::Text(text))?;
+        variables.mark_untrusted(name.clone());
     }
     if let Some(name) = &capture.matched {
         variables.assign(name, Value::Text(outcome.matched_text.clone()))?;
+        variables.mark_untrusted(name.clone());
+    }
+    Ok(())
+}
+
+/// Limits that keep a script from running away (decision D6: constants in v1).
+const MAX_FOREACH_ITEMS: usize = 1000;
+const MAX_STEPS: usize = 20_000;
+const MAX_RUN_DEPTH: usize = 5;
+
+/// One entry of the executor's stack: a slice of steps (a script body, an `if`
+/// branch or a `foreach` body) and the position inside it.
+struct Frame<'a> {
+    steps: &'a [Step],
+    index: usize,
+    /// Depth of nested `run:` calls.
+    depth: usize,
+    kind: FrameKind<'a>,
+}
+
+enum FrameKind<'a> {
+    /// A script body or one branch of an `if`.
+    Body,
+    /// The body of a script started by `run:`; `return` stops here.
+    Run,
+    /// Marks the end of a `run:`; counts the call as one completed step.
+    RunEnd,
+    /// The body of a `foreach`; reaching its end starts the next iteration.
+    Loop(Box<LoopState<'a>>),
+}
+
+struct LoopState<'a> {
+    items: Vec<String>,
+    position: usize,
+    var: &'a str,
+    index_var: Option<&'a str>,
+    untrusted: bool,
+    /// Values the loop variables had before the loop, to put back afterwards.
+    saved: Vec<(String, Option<Value>, bool)>,
+}
+
+impl<'a> LoopState<'a> {
+    fn new(
+        items: Vec<String>,
+        var: &'a str,
+        index_var: Option<&'a str>,
+        untrusted: bool,
+        variables: &Variables,
+    ) -> Self {
+        let saved = std::iter::once(var)
+            .chain(index_var)
+            .map(|name| {
+                (
+                    name.to_string(),
+                    variables.get(name).cloned(),
+                    variables.is_untrusted(name),
+                )
+            })
+            .collect();
+        Self {
+            items,
+            position: 0,
+            var,
+            index_var,
+            untrusted,
+            saved,
+        }
+    }
+
+    /// Sets the loop variables for the current iteration.
+    fn bind(&self, variables: &mut Variables) -> Result<(), RunnerError> {
+        variables.assign(self.var, Value::Text(self.items[self.position].clone()))?;
+        if self.untrusted {
+            variables.mark_untrusted(self.var);
+        }
+        if let Some(index_var) = self.index_var {
+            variables.assign(index_var, Value::Text(self.position.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, variables: &mut Variables) {
+        for (name, previous, untrusted) in &self.saved {
+            variables.restore(name, previous.clone(), *untrusted);
+        }
+    }
+}
+
+/// Counts one executed step (or loop iteration) against the run limit.
+fn count_step(steps_run: &mut usize) -> Result<(), RunnerError> {
+    *steps_run += 1;
+    if *steps_run > MAX_STEPS {
+        return Err(RunnerError(format!(
+            "script exceeded the limit of {MAX_STEPS} steps"
+        )));
     }
     Ok(())
 }
@@ -96,9 +193,10 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
     hooks: &H,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<RunReport, RunnerError> {
-    let mut report = RunReport { steps: Vec::new() };
+    let mut report = RunReport::default();
     use std::sync::atomic::Ordering;
     let mut last_sent: Option<String> = None;
+    let mut steps_run = 0usize;
     let mut prompt: Option<Prompt> = match variables.get_text("_prompt").filter(|t| !t.is_empty()) {
         Some(text) => Some(Prompt {
             pattern: parse_pattern(text).map_err(RunnerError)?,
@@ -107,24 +205,43 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
         }),
         None => None,
     };
-    // Each frame is a slice of steps (a script body or one `if` branch), the
-    // position inside it and the `run:` depth. `usize::MAX` marks the end of a
-    // nested `run:`.
-    let mut stack: Vec<(&[Step], usize, usize)> = vec![(script.steps.as_slice(), 0, 0)];
-    while let Some((current, index, depth)) = stack.pop() {
-        if index == usize::MAX {
+    let mut stack: Vec<Frame> = vec![Frame {
+        steps: script.steps.as_slice(),
+        index: 0,
+        depth: 0,
+        kind: FrameKind::Body,
+    }];
+    while let Some(mut frame) = stack.pop() {
+        if matches!(frame.kind, FrameKind::RunEnd) {
             report.steps.push(StepStatus::Completed);
             continue;
         }
-        if index >= current.len() {
+        if frame.index >= frame.steps.len() {
+            // End of a body. A loop body starts the next iteration.
+            if let FrameKind::Loop(mut state) = frame.kind {
+                state.position += 1;
+                if state.position < state.items.len() {
+                    count_step(&mut steps_run)?;
+                    state.bind(variables)?;
+                    frame.kind = FrameKind::Loop(state);
+                    frame.index = 0;
+                    stack.push(frame);
+                } else {
+                    state.restore(variables);
+                }
+            }
             continue;
         }
         if cancelled.load(Ordering::Relaxed) {
             report.steps.push(StepStatus::Cancelled);
             return Ok(report);
         }
-        let step = &current[index];
-        stack.push((current, index + 1, depth));
+        count_step(&mut steps_run)?;
+        let steps = frame.steps;
+        let depth = frame.depth;
+        let step = &steps[frame.index];
+        frame.index += 1;
+        stack.push(frame);
         match step {
             Step::Send(s) => {
                 session.send(&variables.interpolate_outbound(s)?).await?;
@@ -176,7 +293,7 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
                         "capture needs a prompt: set one with prompt:".into(),
                     ));
                 };
-                let command = variables.interpolate(command)?;
+                let command = variables.interpolate_command(command)?;
                 session.send(&command).await?;
                 last_sent = Some(command);
                 let outcome = session
@@ -191,8 +308,10 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
                     let text = normalize_newlines(&outcome.before);
                     let text = strip_echo(text, last_sent.as_deref());
                     variables.assign(name, Value::Text(drop_prompt_line(&text).to_string()))?;
+                    variables.mark_untrusted(name.clone());
                     variables.insert("_matched", "true");
                     variables.insert("_match", outcome.matched_text);
+                    variables.mark_untrusted("_match");
                 } else if !cancelled.load(Ordering::Relaxed) {
                     return Err(RunnerError(
                         "capture timed out waiting for the prompt".into(),
@@ -214,33 +333,57 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
                 variables.protect(name.clone());
             }
             Step::Run(name) => {
-                if depth >= 5 {
-                    return Err(RunnerError("nested script depth exceeds 5".into()));
+                if depth >= MAX_RUN_DEPTH {
+                    return Err(RunnerError(format!(
+                        "nested script depth exceeds {MAX_RUN_DEPTH}"
+                    )));
                 }
                 let child = scripts
                     .get(name)
                     .ok_or_else(|| RunnerError(format!("unknown script: {name}")))?;
-                stack.push((current, usize::MAX, depth));
-                stack.push((child.steps.as_slice(), 0, depth + 1));
+                stack.push(Frame {
+                    steps: &[],
+                    index: 0,
+                    depth,
+                    kind: FrameKind::RunEnd,
+                });
+                stack.push(Frame {
+                    steps: child.steps.as_slice(),
+                    index: 0,
+                    depth: depth + 1,
+                    kind: FrameKind::Run,
+                });
                 continue;
             }
             Step::Set { name, expr } => {
+                let untrusted = is_untrusted_expr(expr, variables);
                 let value = eval(expr, variables)?;
                 variables.assign(name, value)?;
+                if untrusted {
+                    variables.mark_untrusted(name.clone());
+                }
             }
             Step::Default { name, expr } => {
                 variables.check_assignable(name)?;
                 if variables.is_unset_or_empty(name) {
+                    let untrusted = is_untrusted_expr(expr, variables);
                     let value = eval(expr, variables)?;
                     variables.assign(name, value)?;
+                    if untrusted {
+                        variables.mark_untrusted(name.clone());
+                    }
                 }
             }
             Step::Unset(name) => variables.unset(name)?,
             Step::Append { name, expr } => {
+                let untrusted = is_untrusted_expr(expr, variables);
                 let Value::Text(item) = eval(expr, variables)? else {
                     return Err(RunnerError("append needs a text value".into()));
                 };
                 variables.append(name, item)?;
+                if untrusted {
+                    variables.mark_untrusted(name.clone());
+                }
             }
             Step::If { arms, otherwise } => {
                 let mut chosen: Option<&[Step]> = None;
@@ -251,8 +394,93 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
                     }
                 }
                 if let Some(body) = chosen.or(otherwise.as_deref()) {
-                    stack.push((body, 0, depth));
+                    stack.push(Frame {
+                        steps: body,
+                        index: 0,
+                        depth,
+                        kind: FrameKind::Body,
+                    });
                 }
+            }
+            Step::ForEach {
+                index,
+                var,
+                source,
+                body,
+            } => {
+                let untrusted = is_untrusted_expr(source, variables);
+                let Value::List(items) = eval(source, variables)? else {
+                    return Err(RunnerError(
+                        "foreach needs a list; use lines() or split() on a text".into(),
+                    ));
+                };
+                if items.len() > MAX_FOREACH_ITEMS {
+                    return Err(RunnerError(format!(
+                        "foreach has {} items; the limit is {MAX_FOREACH_ITEMS}",
+                        items.len()
+                    )));
+                }
+                if !items.is_empty() {
+                    let state = LoopState::new(items, var, index.as_deref(), untrusted, variables);
+                    state.bind(variables)?;
+                    stack.push(Frame {
+                        steps: body.as_slice(),
+                        index: 0,
+                        depth,
+                        kind: FrameKind::Loop(Box::new(state)),
+                    });
+                }
+            }
+            Step::Break => {
+                // Drop frames up to and including the innermost loop.
+                while let Some(frame) = stack.pop() {
+                    if let FrameKind::Loop(state) = frame.kind {
+                        state.restore(variables);
+                        break;
+                    }
+                }
+            }
+            Step::Continue => {
+                // Drop the frames above the innermost loop and end its body.
+                while let Some(top) = stack.last_mut() {
+                    if matches!(top.kind, FrameKind::Loop(_)) {
+                        top.index = top.steps.len();
+                        break;
+                    }
+                    stack.pop();
+                }
+            }
+            Step::Return => {
+                // Drop frames up to and including the current script's body.
+                while let Some(frame) = stack.pop() {
+                    match frame.kind {
+                        FrameKind::Loop(state) => state.restore(variables),
+                        FrameKind::Run => break,
+                        _ => {}
+                    }
+                }
+            }
+            Step::Exit => {
+                report.steps.push(StepStatus::Completed);
+                for frame in stack.drain(..) {
+                    if let FrameKind::Loop(state) = frame.kind {
+                        state.restore(variables);
+                    }
+                }
+                return Ok(report);
+            }
+            Step::Fail(message) => {
+                let message = variables.interpolate(message)?;
+                return Err(RunnerError(if message.trim().is_empty() {
+                    "script failed".into()
+                } else {
+                    message
+                }));
+            }
+            Step::Log(text) => {
+                let line = variables.interpolate(text)?;
+                hooks.log(&line).await;
+                report.logs.push(line);
             }
         }
         report.steps.push(StepStatus::Completed);

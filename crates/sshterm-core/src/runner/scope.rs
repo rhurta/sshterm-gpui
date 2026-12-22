@@ -77,6 +77,23 @@ fn scope_steps(steps: &[Step], rename: &dyn Fn(&str) -> Option<String>) -> Vec<S
                 expr: expr.rewritten(rename, &template),
             },
             Step::Unset(name) => Step::Unset(target(name)),
+            Step::ForEach {
+                index,
+                var,
+                source,
+                body,
+            } => Step::ForEach {
+                index: index.as_deref().map(target),
+                var: target(var),
+                source: source.rewritten(rename, &template),
+                body: scope_steps(body, rename),
+            },
+            Step::Break => Step::Break,
+            Step::Continue => Step::Continue,
+            Step::Return => Step::Return,
+            Step::Exit => Step::Exit,
+            Step::Fail(message) => Step::Fail(template(message)),
+            Step::Log(text) => Step::Log(template(text)),
             Step::If { arms, otherwise } => Step::If {
                 arms: arms
                     .iter()
