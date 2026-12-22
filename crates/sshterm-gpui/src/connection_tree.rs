@@ -79,6 +79,10 @@ struct RowMeta {
 /// tree. It is presentation-only and never persisted as a vault folder.
 const RECENTS_ID: &str = "__recents__";
 
+fn recent_folder_expanded(expanded: &BTreeMap<String, bool>) -> bool {
+    expanded.get(RECENTS_ID).copied().unwrap_or(true)
+}
+
 /// A plain typed character should move focus to the search box. Modified
 /// keystrokes and navigation keys are left to the tree and the input.
 fn is_type_to_search_character(keystroke: &gpui_kit::Keystroke) -> bool {
@@ -140,7 +144,7 @@ impl ConnectionTree {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::tr("tree.search")));
         let tree_state = cx.new(|cx| TreeState::new(cx));
-        let recent_expanded = expanded.get(RECENTS_ID).copied().unwrap_or(true);
+        let recent_expanded = recent_folder_expanded(&expanded);
         let mut this = Self {
             vault,
             scripts,
@@ -1805,6 +1809,18 @@ mod tests {
         let mut non_printable = Keystroke::parse("a").unwrap();
         non_printable.key_char = Some("\n".to_string());
         assert!(!is_type_to_search_character(&non_printable));
+    }
+
+    #[test]
+    fn recent_folder_expansion_defaults_open_and_restores_saved_state() {
+        let mut expanded = BTreeMap::new();
+        assert!(recent_folder_expanded(&expanded));
+
+        expanded.insert(RECENTS_ID.to_string(), false);
+        assert!(!recent_folder_expanded(&expanded));
+
+        expanded.insert(RECENTS_ID.to_string(), true);
+        assert!(recent_folder_expanded(&expanded));
     }
 
     #[test]
