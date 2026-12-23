@@ -18,17 +18,7 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
             continue;
         }
         let line_error = |message: &str| RunnerError(format!("line {}: {message}", i + 1));
-        let (op, arg) = match line.split_once(':') {
-            Some((op, arg)) => (op.trim(), arg.trim()),
-            None if matches!(
-                line,
-                "else" | "end" | "break" | "continue" | "return" | "exit"
-            ) =>
-            {
-                (line, "")
-            }
-            None => return Err(line_error("expected operation:")),
-        };
+        let (op, arg) = split_line(line).ok_or_else(|| line_error("expected operation:"))?;
         match op {
             "param" => {
                 if !open.is_empty() {
@@ -342,6 +332,57 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
 
 const MAX_BLOCK_DEPTH: usize = 8;
 
+/// Every operation a script line can start with.
+pub(super) const OPERATIONS: &[&str] = &[
+    "send", "send_raw", "expect", "sleep", "confirm", "secret", "run", "param", "default", "set",
+    "unset", "append", "prompt", "capture", "if", "elif", "else", "end", "foreach", "break",
+    "continue", "return", "exit", "fail", "log",
+];
+
+/// Operations that open, continue, close or leave a block.
+pub(super) fn is_control_operation(op: &str) -> bool {
+    matches!(
+        op,
+        "if" | "elif"
+            | "else"
+            | "end"
+            | "foreach"
+            | "break"
+            | "continue"
+            | "return"
+            | "exit"
+            | "fail"
+    )
+}
+
+/// Operations that may be written without the colon because they take no argument.
+fn is_bare_operation(line: &str) -> bool {
+    matches!(
+        line,
+        "else" | "end" | "break" | "continue" | "return" | "exit"
+    )
+}
+
+/// Splits a trimmed script line into its operation and argument.
+pub(super) fn split_line(line: &str) -> Option<(&str, &str)> {
+    match line.split_once(':') {
+        Some((op, arg)) => Some((op.trim(), arg.trim())),
+        None if is_bare_operation(line) => Some((line, "")),
+        None => None,
+    }
+}
+
+/// True when some line starts with a script operation (`send: ...`, `end`, ...).
+/// Plain command text, such as `show version`, does not.
+pub fn looks_like_script(source: &str) -> bool {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(split_line)
+        .any(|(op, _)| OPERATIONS.contains(&op))
+}
+
 /// Variable name that a script may write to (`capture=`, `match=`, `capture:`).
 fn target_name(name: &str) -> Result<String, String> {
     if !is_identifier(name) {
@@ -599,7 +640,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
     }
 }
 
-fn split_expect_options(arg: &str) -> (&str, Vec<&str>) {
+pub(super) fn split_expect_options(arg: &str) -> (&str, Vec<&str>) {
     if let Some(end) = quoted_expect_end(arg) {
         return (&arg[..end], option_tokens(&arg[end..]));
     }

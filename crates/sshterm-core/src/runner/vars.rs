@@ -26,6 +26,13 @@ fn has_control_characters(text: &str) -> bool {
     text.chars().any(|c| c.is_control() && c != '\t')
 }
 
+fn truncate_display(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 fn check_list_size(value: &Value) -> Result<(), RunnerError> {
     match value {
         Value::List(items) if items.len() > MAX_LIST_ITEMS => Err(RunnerError(format!(
@@ -55,6 +62,29 @@ impl Variables {
     }
     pub fn get_text(&self, name: &str) -> Option<&str> {
         self.values.get(name).and_then(Value::as_text)
+    }
+    /// Names and display values of the variables, sorted by name, for an inspector.
+    /// Secrets are masked, lists are shown as `[a, b]`, long values are cut and the
+    /// runner's internal scoped names (`__...`) are left out.
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
+            .values
+            .iter()
+            .filter(|(name, _)| !name.starts_with("__"))
+            .map(|(name, value)| {
+                let shown = if self.is_protected(name) {
+                    "••••••".to_string()
+                } else {
+                    match value {
+                        Value::Text(text) => text.clone(),
+                        Value::List(items) => format!("[{}]", items.join(", ")),
+                    }
+                };
+                (name.clone(), truncate_display(&shown, 160))
+            })
+            .collect();
+        entries.sort();
+        entries
     }
     /// Marks a name as a built-in: scripts can read it but not assign or unset it.
     pub fn mark_readonly(&mut self, name: impl Into<String>) {
@@ -379,9 +409,10 @@ pub(super) fn rewrite_template(input: &str, rename: &dyn Fn(&str) -> Option<Stri
     out
 }
 
-/// Variable names a template refers to (`{{name}}` and `{{name|default}}`).
-pub(super) fn template_names(input: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// Variables a template refers to, with whether the reference has a default
+/// (`{{name}}` and `{{name|default}}`).
+pub(super) fn template_refs(input: &str) -> Vec<(String, bool)> {
+    let mut refs = Vec::new();
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
         let before = &rest[..start];
@@ -394,7 +425,18 @@ pub(super) fn template_names(input: &str) -> Vec<String> {
         };
         let token = &rest[..end];
         rest = &rest[end + 2..];
-        names.push(token.split('|').next().unwrap_or(token).trim().to_string());
+        match token.split_once('|') {
+            Some((name, _)) => refs.push((name.trim().to_string(), true)),
+            None => refs.push((token.trim().to_string(), false)),
+        }
     }
-    names
+    refs
+}
+
+/// Variable names a template refers to.
+pub(super) fn template_names(input: &str) -> Vec<String> {
+    template_refs(input)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }

@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+mod analysis;
 mod buffer;
 mod exec;
 mod expr;
 mod funcs;
+mod highlight;
 mod parse;
 mod scope;
+mod simulate;
 #[cfg(test)]
 mod tests;
 mod value;
@@ -19,11 +22,14 @@ mod vars;
 
 use crate::vault::scripts::ScriptVariable;
 
+pub use analysis::{AnalysisContext, Diagnostic, PREDEFINED_VARIABLES, Severity, analyze};
 pub use buffer::OutputBuffer;
 pub use exec::execute;
 pub use expr::{CmpOp, Expr, parse_expr};
-pub use parse::parse;
+pub use highlight::{Span, TokenKind, highlight};
+pub use parse::{looks_like_script, parse};
 pub use scope::scope_script;
+pub use simulate::{SimEvent, Simulation, simulate, simulate_source};
 pub use value::Value;
 pub use vars::{Variables, merge_declarations, resolve_variables};
 

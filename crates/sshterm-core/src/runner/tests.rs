@@ -2413,3 +2413,586 @@ fn scope_script_renames_loops_and_messages() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// S4: highlighting, static analysis and simulation
+// ---------------------------------------------------------------------------
+
+fn kinds(source: &str) -> Vec<(&str, TokenKind)> {
+    highlight(source)
+        .into_iter()
+        .map(|span| (&source[span.start..span.end], span.kind))
+        .collect()
+}
+
+#[test]
+fn highlight_marks_operations_controls_and_comments() {
+    assert_eq!(
+        kinds("# note\nsend: ls\nif: x\nelse\nend:\nbreak\nnope: x\nstray line"),
+        vec![
+            ("# note", TokenKind::Comment),
+            ("send", TokenKind::Operation),
+            ("if", TokenKind::Control),
+            ("x", TokenKind::Name),
+            ("else", TokenKind::Control),
+            ("end", TokenKind::Control),
+            ("break", TokenKind::Control),
+            ("nope", TokenKind::Error),
+            ("stray line", TokenKind::Error),
+        ]
+    );
+}
+
+#[test]
+fn highlight_finds_template_references_but_not_escaped_braces() {
+    assert_eq!(
+        kinds("send: echo {{host}} \\{{literal}} {{x|d}}"),
+        vec![
+            ("send", TokenKind::Operation),
+            ("{{host}}", TokenKind::Template),
+            ("{{x|d}}", TokenKind::Template),
+        ]
+    );
+    assert_eq!(
+        kinds("capture: out = show {{iface}} | include up"),
+        vec![
+            ("capture", TokenKind::Operation),
+            ("out", TokenKind::Name),
+            ("{{iface}}", TokenKind::Template),
+        ]
+    );
+    assert_eq!(
+        kinds("secret: pw Password of {{host}}"),
+        vec![
+            ("secret", TokenKind::Operation),
+            ("pw", TokenKind::Name),
+            ("{{host}}", TokenKind::Template),
+        ]
+    );
+}
+
+#[test]
+fn highlight_expect_and_prompt_patterns_and_options() {
+    assert_eq!(
+        kinds("expect: /#/i timeout=3s capture=out on_timeout=continue"),
+        vec![
+            ("expect", TokenKind::Operation),
+            ("/#/i", TokenKind::Regex),
+            ("timeout=", TokenKind::Option),
+            ("3s", TokenKind::Number),
+            ("capture=", TokenKind::Option),
+            ("on_timeout=", TokenKind::Option),
+        ]
+    );
+    assert_eq!(
+        kinds("prompt: 'router{{n}}>' settle=150ms"),
+        vec![
+            ("prompt", TokenKind::Operation),
+            ("'router", TokenKind::String),
+            ("{{n}}", TokenKind::Template),
+            (">'", TokenKind::String),
+            ("settle=", TokenKind::Option),
+            ("150ms", TokenKind::Number),
+        ]
+    );
+    assert_eq!(
+        kinds("expect: Password:"),
+        vec![("expect", TokenKind::Operation)]
+    );
+    assert_eq!(kinds("sleep: 500ms")[1], ("500ms", TokenKind::Number));
+    assert_eq!(
+        kinds("run: Tools/no-paging")[1],
+        ("Tools/no-paging", TokenKind::String)
+    );
+}
+
+#[test]
+fn highlight_expressions() {
+    assert_eq!(
+        kinds("set: n = count(xs) > 2 and 'a{{x}}b' != \"c\" or y matches /^u/i"),
+        vec![
+            ("set", TokenKind::Operation),
+            ("n", TokenKind::Name),
+            ("count", TokenKind::Function),
+            ("xs", TokenKind::Name),
+            (">", TokenKind::Operator),
+            ("2", TokenKind::Number),
+            ("and", TokenKind::Operator),
+            ("'a", TokenKind::String),
+            ("{{x}}", TokenKind::Template),
+            ("b'", TokenKind::String),
+            ("!=", TokenKind::Operator),
+            ("\"c\"", TokenKind::String),
+            ("or", TokenKind::Operator),
+            ("y", TokenKind::Name),
+            ("matches", TokenKind::Operator),
+            ("/^u/i", TokenKind::Regex),
+        ]
+    );
+    assert_eq!(
+        kinds("if: nope(x) or -3 <= first(ys) or x ~ y"),
+        vec![
+            ("if", TokenKind::Control),
+            ("nope", TokenKind::Error),
+            ("x", TokenKind::Name),
+            ("or", TokenKind::Operator),
+            ("-3", TokenKind::Number),
+            ("<=", TokenKind::Operator),
+            ("first", TokenKind::Function),
+            ("ys", TokenKind::Name),
+            ("or", TokenKind::Operator),
+            ("x", TokenKind::Name),
+            ("~", TokenKind::Error),
+            ("y", TokenKind::Name),
+        ]
+    );
+}
+
+#[test]
+fn highlight_foreach_and_param() {
+    assert_eq!(
+        kinds("foreach: i, line in lines(out)"),
+        vec![
+            ("foreach", TokenKind::Control),
+            ("i", TokenKind::Name),
+            ("line", TokenKind::Name),
+            ("in", TokenKind::Operator),
+            ("lines", TokenKind::Function),
+            ("out", TokenKind::Name),
+        ]
+    );
+    assert_eq!(
+        kinds("param: vrf default=ims choices=ims,mgmt required label='Un valor'"),
+        vec![
+            ("param", TokenKind::Operation),
+            ("vrf", TokenKind::Name),
+            ("default=", TokenKind::Option),
+            ("choices=", TokenKind::Option),
+            ("required", TokenKind::Option),
+            ("label=", TokenKind::Option),
+            ("'Un valor'", TokenKind::String),
+        ]
+    );
+}
+
+#[test]
+fn highlight_spans_are_ordered_non_overlapping_and_on_char_boundaries() {
+    let source = "# ñandú ✓\nsend: echo ñ {{x}} ✓\nset: a = 'ñ{{y}}✓' contains ['é', \"ü\"]\n\
+                  expect: /ñ+/ms timeout=1s\nforeach: i, é in lines('✓')\nlog: ✓ {{é}}\nend\n\
+                  if: x ~ 'unterminated\nset: x = (1\nparam: a label='open\n\r\n  \n";
+    let spans = highlight(source);
+    assert!(!spans.is_empty());
+    let mut last_end = 0;
+    for span in &spans {
+        assert!(span.start >= last_end, "overlap at {span:?}");
+        assert!(span.end > span.start && span.end <= source.len());
+        assert!(source.is_char_boundary(span.start) && source.is_char_boundary(span.end));
+        last_end = span.end;
+    }
+    assert!(highlight("").is_empty());
+}
+
+#[test]
+fn highlight_offsets_account_for_indentation_and_crlf() {
+    let source = "  send: a\r\n\tset: x = 1\r\n";
+    let found = kinds(source);
+    assert_eq!(found[0], ("send", TokenKind::Operation));
+    assert_eq!(found[1], ("set", TokenKind::Operation));
+    assert!(found.contains(&("1", TokenKind::Number)));
+}
+
+#[test]
+fn looks_like_script_tells_scripts_from_plain_commands() {
+    assert!(looks_like_script("send: ls"));
+    assert!(looks_like_script("# header\n\nend"));
+    assert!(looks_like_script("ls -l\nexit"));
+    assert!(!looks_like_script("show version\nshow ip route"));
+    assert!(!looks_like_script("echo a: b\n# send: x"));
+    assert!(!looks_like_script(""));
+}
+
+fn declared(names: &[&str]) -> AnalysisContext {
+    AnalysisContext {
+        declared: names
+            .iter()
+            .map(|name| ScriptVariable::Text {
+                name: (*name).into(),
+                label: String::new(),
+                required: false,
+                default: String::new(),
+            })
+            .collect(),
+        ..AnalysisContext::default()
+    }
+}
+
+fn messages(source: &str, context: &AnalysisContext) -> Vec<String> {
+    analyze(source, context)
+        .into_iter()
+        .map(|d| d.to_string())
+        .collect()
+}
+
+#[test]
+fn analysis_reports_the_first_syntax_error_with_its_line() {
+    let found = analyze("send: ok\nif: x\nsend: y", &AnalysisContext::default());
+    assert_eq!(
+        found,
+        vec![Diagnostic {
+            line: 2,
+            severity: Severity::Error,
+            message: "if block is never closed with end".into(),
+        }]
+    );
+    let found = analyze("send: ok\nbogus: 1", &AnalysisContext::default());
+    assert_eq!((found[0].line, found[0].severity), (2, Severity::Error));
+    assert!(found[0].message.contains("unknown operation"));
+}
+
+#[test]
+fn analysis_of_a_correct_script_is_empty() {
+    let source = "param: vrf default=ims\n\
+        prompt: /[>#] *$/\n\
+        send: terminal length 0\n\
+        capture: out = show {{vrf}} {{host}}\n\
+        set: down = findall(out, /^([^ ]+) +down/m)\n\
+        foreach: i, iface in down\n\
+        log: {{i}} {{iface}}\n\
+        end\n\
+        if: count(down) == 0\n\
+        exit\n\
+        end";
+    assert_eq!(
+        messages(source, &AnalysisContext::default()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn analysis_warns_once_about_variables_that_nothing_provides() {
+    let found = messages(
+        "send: {{a}} {{a}} {{b|fallback}}\nlog: {{a}}\nset: c = d",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with("line 1: variable a is not declared"));
+    assert!(found[1].starts_with("line 3: variable d is not declared"));
+}
+
+#[test]
+fn analysis_knows_where_variables_come_from() {
+    let mut context = declared(&["meta"]);
+    context.external = vec!["site".into()];
+    let source = "param: p\n\
+        set: made = '1'\n\
+        send: {{meta}} {{site}} {{p}} {{made}} {{host}} {{datetime}}\n\
+        secret: pw ask\n\
+        send: {{pw}}\n\
+        expect: x capture=got match=hit\n\
+        send: {{got}} {{hit}} {{_matched}} {{_match}}";
+    assert_eq!(messages(source, &context), Vec::<String>::new());
+}
+
+#[test]
+fn analysis_checks_secret_use() {
+    let found = messages(
+        "secret: pw ask\nsend: {{pw}}\nlog: {{pw}}\nset: x = pw\nif: pw == 'a'\nend\nset: pw = 'x'\nunset: pw",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(
+        found,
+        vec![
+            "line 3: secret variable pw can only be used by send and send_raw",
+            "line 4: secret variable pw cannot be used in an expression",
+            "line 5: secret variable pw cannot be used in an expression",
+            "line 7: cannot assign secret variable: pw",
+            "line 8: cannot unset a predefined or secret variable: pw",
+        ]
+    );
+    let secret_param = AnalysisContext {
+        declared: vec![ScriptVariable::Secret {
+            name: "token".into(),
+            label: String::new(),
+            required: true,
+        }],
+        ..AnalysisContext::default()
+    };
+    assert_eq!(
+        messages("send: {{token}}\nconfirm: {{token}}", &secret_param),
+        vec!["line 2: secret variable token can only be used by send and send_raw"]
+    );
+}
+
+#[test]
+fn analysis_rejects_assigning_predefined_variables() {
+    let found = messages(
+        "set: host = 'x'\nappend: user = 'x'\nunset: port\ncapture: name = ls\nexpect: x capture=date\nforeach: folder in ['a']\nend",
+        &declared(&[]),
+    );
+    assert_eq!(found.len(), 7, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|m| m == "line 1: cannot assign predefined variable: host")
+    );
+    assert!(found.iter().any(|m| m.starts_with("line 3: cannot unset")));
+    assert!(
+        found
+            .iter()
+            .any(|m| m == "line 6: cannot assign predefined variable: folder")
+    );
+}
+
+#[test]
+fn analysis_expects_a_prompt_before_capture() {
+    let source = "capture: a = ls\nprompt: /#/\ncapture: b = ls";
+    assert_eq!(
+        messages(source, &AnalysisContext::default()),
+        vec!["line 1: capture needs a prompt: add prompt: before it"]
+    );
+    let seeded = AnalysisContext {
+        prompt_seeded: true,
+        ..AnalysisContext::default()
+    };
+    assert!(messages("capture: a = ls", &seeded).is_empty());
+}
+
+#[test]
+fn analysis_checks_nested_script_names_when_the_library_is_known() {
+    let known = AnalysisContext {
+        library: Some(vec!["Tools/no-paging".into()]),
+        ..AnalysisContext::default()
+    };
+    assert_eq!(
+        messages("run: Tools/no-paging\nrun: Tools/other", &known),
+        vec!["line 2: unknown script: Tools/other"]
+    );
+    assert!(messages("run: anything", &AnalysisContext::default()).is_empty());
+}
+
+#[test]
+fn analysis_reports_unused_params_and_unreachable_steps() {
+    let found = messages(
+        "param: used\nparam: spare\nsend: {{used}}\nexit\nsend: never\nsend: also-never",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(
+        found,
+        vec![
+            "line 2: param spare is never used",
+            "line 5: this step can never run: the previous step ends the flow",
+        ]
+    );
+    let found = messages(
+        "foreach: x in ['a']\nif: x == 'a'\ncontinue\nelse\nsend: ok\nend\nbreak\nsend: after-break\nend\nfail: x",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(
+        found,
+        vec!["line 8: this step can never run: the previous step ends the flow"]
+    );
+}
+
+#[test]
+fn analysis_scopes_loop_variables_to_their_loop() {
+    let found = messages(
+        "foreach: i, item in ['a']\nsend: {{i}} {{item}}\nend\nsend: {{item}}",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("line 4: variable item is not declared"));
+    // A variable that already existed keeps existing after the loop.
+    assert!(
+        messages(
+            "set: item = 'x'\nforeach: item in ['a']\nend\nsend: {{item}}",
+            &AnalysisContext::default()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn analysis_warns_about_runner_variables_read_too_early() {
+    let found = messages(
+        "log: {{_matched}}\nif: _prompt\nend\nsend: x\nexpect: y\nlog: {{_matched}} {{_match}}",
+        &AnalysisContext::default(),
+    );
+    assert_eq!(
+        found,
+        vec![
+            "line 1: _matched is only set after an expect or capture",
+            "line 2: _prompt is only set after prompt:",
+        ]
+    );
+}
+
+#[test]
+fn analysis_output_is_sorted_by_line() {
+    let found = analyze(
+        "param: spare\nsend: {{late}}\nset: host = 'x'",
+        &AnalysisContext::default(),
+    );
+    let lines: Vec<usize> = found.iter().map(|d| d.line).collect();
+    assert_eq!(lines, vec![1, 2, 3]);
+}
+
+fn simulation(source: &str) -> Simulation {
+    simulate_source(source, &[], &HashMap::new())
+}
+
+#[test]
+fn simulation_substitutes_inputs_and_masks_secrets() {
+    let metadata = vec![
+        ScriptVariable::Choice {
+            name: "vrf".into(),
+            label: String::new(),
+            required: true,
+            choices: vec!["ims".into(), "mgmt".into()],
+            default: String::new(),
+        },
+        ScriptVariable::Secret {
+            name: "token".into(),
+            label: String::new(),
+            required: true,
+        },
+    ];
+    let result = simulate_source(
+        "param: n default=2\nparam: tag\nsend: show {{vrf}} {{n}} {{tag}}\nsend: login {{token}}",
+        &metadata,
+        &HashMap::new(),
+    );
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Send("show ims 2 ‹tag›".into()),
+            SimEvent::Send("login ••••••".into()),
+        ]
+    );
+    assert!(
+        result
+            .variables
+            .contains(&("token".into(), "••••••".into()))
+    );
+    assert!(result.variables.contains(&("n".into(), "2".into())));
+    assert_eq!(result.steps, 2);
+}
+
+#[test]
+fn simulation_runs_a_capture_loop_once_with_markers() {
+    let result = simulation(
+        "prompt: /[>#] *$/\ncapture: out = show interfaces\nforeach: line in lines(out)\nsend: inspect {{line}}\nend\nset: found = findall(out, /(down)/)\nif: count(found) == 0\nlog: nothing down\nend",
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Send("show interfaces".into()),
+            SimEvent::Expect("/[>#] *$/".into()),
+            SimEvent::Send("inspect ‹output›".into()),
+            SimEvent::Log("nothing down".into()),
+        ]
+    );
+    assert!(
+        result
+            .variables
+            .contains(&("out".into(), "‹output›".into()))
+    );
+    assert!(result.variables.contains(&("found".into(), "[]".into())));
+}
+
+#[test]
+fn simulation_takes_the_matching_branch_of_an_expect() {
+    let result = simulation(
+        "send: sudo -i\nexpect: /[Pp]assword/ timeout=3s on_timeout=continue\nif: _matched\nlog: asked for a password\nend\nconfirm: go on?\nsleep: 5s",
+    );
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Send("sudo -i".into()),
+            SimEvent::Expect("/[Pp]assword/".into()),
+            SimEvent::Log("asked for a password".into()),
+            SimEvent::Confirm("go on?".into()),
+            SimEvent::Sleep(Duration::from_secs(5)),
+        ]
+    );
+}
+
+#[test]
+fn simulation_reports_the_error_and_keeps_what_ran_before_it() {
+    let result = simulation("send: one\nsend: {{missing}}\nsend: three");
+    assert_eq!(result.events, vec![SimEvent::Send("one".into())]);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("missing variable")
+    );
+
+    let result = simulation("send: one\nfail: stop {{host|here}}");
+    assert_eq!(result.events, vec![SimEvent::Send("one".into())]);
+    assert_eq!(result.error.as_deref(), Some("stop here"));
+
+    let result = simulation("send: one\nif: x");
+    assert_eq!(result.events, vec![]);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("line 2: if block is never closed with end")
+    );
+}
+
+#[test]
+fn simulation_follows_run_and_seeds_the_declared_inputs_of_called_scripts() {
+    let child = parse("param: mode default=safe\nsend: child {{mode}} {{extra}}").unwrap();
+    let mut child_with_input = child.clone();
+    child_with_input.params.push(ScriptVariable::Text {
+        name: "extra".into(),
+        label: String::new(),
+        required: false,
+        default: String::new(),
+    });
+    let library = HashMap::from([(String::from("child"), child_with_input)]);
+    let result = simulate_source("send: before\nrun: child\nsend: after", &[], &library);
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Send("before".into()),
+            SimEvent::Send("child safe ‹extra›".into()),
+            SimEvent::Send("after".into()),
+        ]
+    );
+}
+
+#[test]
+fn simulation_stops_runaway_scripts_like_a_real_run() {
+    let result =
+        simulation("foreach: a in range(1, 200)\nforeach: b in range(1, 200)\nsleep: 1s\nend\nend");
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("limit of 20000 steps")
+    );
+}
+
+#[test]
+fn variable_snapshots_are_sorted_masked_and_bounded() {
+    let mut variables = Variables::default();
+    variables.insert("zeta", "z");
+    variables.insert("alpha", "a".repeat(200));
+    variables.insert_value("list", Value::List(vec!["x".into(), "y".into()]));
+    variables.insert("secret", "classified");
+    variables.protect("secret");
+    variables.insert("__post_login_nested.0.mode", "hidden");
+    let snapshot = variables.snapshot();
+    let names: Vec<&str> = snapshot.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["alpha", "list", "secret", "zeta"]);
+    assert_eq!(snapshot[0].1.chars().count(), 161);
+    assert!(snapshot[0].1.ends_with('…'));
+    assert_eq!(snapshot[1].1, "[x, y]");
+    assert_eq!(snapshot[2].1, "••••••");
+}
