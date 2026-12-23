@@ -1,0 +1,67 @@
+# Scripting S4: editor support
+
+S4 adds what makes the language comfortable to write: colours, checks before running, a dry run and a
+place to read what `log:` wrote. The logic is in `sshterm_core::runner` (headless and tested); the GPUI
+console only displays it (`crates/sshterm-gpui/src/script_check.rs`).
+
+## Highlighting
+
+`runner::highlight(source) -> Vec<Span>` returns non-overlapping spans (`start..end` in UTF-8 bytes) with a
+`TokenKind`: `Comment`, `Operation`, `Control`, `Name`, `Template` (`{{x}}`), `String`, `Number`, `Regex`,
+`Operator`, `Function`, `Option` (`timeout=`, `secret`...) and `Error` (unknown operation, unknown function,
+stray character). It never fails: unfinished lines still get colours.
+
+The console paints the spans as editor decorations with theme colours. Plain command text is not coloured:
+a draft is treated as a script when `runner::looks_like_script` finds a line that starts with a script
+operation (`send: ...`, `end`), or when a script is loaded. Colours refresh on every edit; a theme change shows
+on the next edit.
+
+## Static analysis
+
+`runner::analyze(source, &AnalysisContext) -> Vec<Diagnostic>` (`line`, `severity`, `message`), sorted by line.
+
+- **Errors from the parser** (one, because the parser stops at the first): unclosed or stray blocks,
+  `break` outside `foreach`, `param` inside a block, unknown function or operation, invalid regex...
+- **Errors found afterwards:** assigning or unsetting a predefined variable (`host`, `port`, `user`, `name`,
+  `folder`, `date`, `time`, `datetime`) or a secret; a secret used anywhere except `send` and `send_raw`
+  (patterns, `log:`, `confirm:`, expressions...).
+- **Warnings:** a variable read before anything declared or assigned it (it may come from the connection;
+  reported once per name; `{{x|default}}` is exempt), `_matched`/`_match` before an `expect` or `capture`,
+  `_prompt` before `prompt:`, `capture:` without a prompt, `run:` of a script that is not in the library
+  (when the library is known), a `param` that is never used, and a step that can never run because the
+  previous one ended the flow (`exit`, `return`, `fail`, `break`, `continue`).
+
+`AnalysisContext` carries the inputs declared as metadata (so they count as defined and secrets are known),
+names the host provides, the library of saved scripts and whether `_prompt` is seeded.
+
+## Dry run
+
+`runner::simulate_source(source, metadata, library) -> Simulation` runs the **real executor** against a session
+that sends nothing. `Simulation` has the ordered `events` (what would be sent, expected, confirmed, logged, or
+waited for), the final `variables` (secrets masked, long values cut), the executed `steps` and the `error` that
+stopped it, if any.
+
+- Declared inputs take their default, the first choice or a `‹name›` marker; secrets are `••••••`.
+- Output from the equipment is a marker: a `capture:` stores `‹output›`, so a `foreach` over `lines()` of it
+  runs once; every `expect` matches (so `_matched` is true); `sleep` does not wait; `confirm:` is accepted.
+- It checks the text, the variables and the structure. It cannot tell what the equipment would answer, and
+  branches that depend on that follow the marker.
+- The execution limits apply, so a runaway loop ends with the usual error.
+
+`Variables::snapshot()` is the list used for the final variables.
+
+## In the console
+
+- **Check** opens a dialog with the problems, the simulation (omitted when there is a syntax error) and the
+  final variables. It works on the text in the editor with the metadata of the loaded script. `run:` scripts
+  are not resolved yet: a script that calls another one stops with `unknown script` in the simulation.
+- **Log** appears after a manual run that wrote `log:` lines or failed, and shows them with the error, if any.
+  `ManualScriptHooks` collects the lines, so they survive a failed run.
+- **Saving** a script reports the number of problems and the first one in the console status line (red when
+  any is an error). The save is never blocked.
+- The **script help** text was rewritten to describe S1 to S3.
+
+## Not included
+
+A progress panel that updates while the script runs (the log is shown after it ends), a live variables
+inspector for real runs, live diagnostics under the editor and resolving `run:` in the simulation.

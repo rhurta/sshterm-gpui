@@ -26,6 +26,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled, WeakEntity, Window, div, px,
 };
+use sshterm_core::runner;
 use sshterm_core::script_store::{self, ScriptsLibrary, ScriptsState};
 use sshterm_core::vault::scripts::{ScriptDetail, ScriptVariable};
 use tokio::sync::oneshot;
@@ -1578,6 +1579,15 @@ fn save(state: &Rc<State>, as_new: bool, overwrite: bool, cx: &mut App) -> bool 
         refresh(state, cx);
         return false;
     }
+    // Saving is never blocked by the checks (a draft may be unfinished); the
+    // console status reports what the static analysis found.
+    let problems = runner::analyze(
+        &state.body,
+        &runner::AnalysisContext {
+            declared: variables.clone(),
+            ..runner::AnalysisContext::default()
+        },
+    );
     let folder_id = scripts_tree::target_folder_id(&tree, state.selected.borrow().as_deref());
     let id = if as_new {
         None
@@ -1612,7 +1622,17 @@ fn save(state: &Rc<State>, as_new: bool, overwrite: bool, cx: &mut App) -> bool 
                         id,
                         name: name.clone(),
                     });
-                    console.set_status(i18n::tr_with("scripts.saved", "name", &name), false);
+                    let has_errors = problems
+                        .iter()
+                        .any(|problem| problem.severity == runner::Severity::Error);
+                    let status = match problems.first() {
+                        Some(first) => i18n::tr("scripts.saved_with_problems")
+                            .replace("%{name}", &name)
+                            .replace("%{count}", &problems.len().to_string())
+                            .replace("%{first}", &first.to_string()),
+                        None => i18n::tr_with("scripts.saved", "name", &name),
+                    };
+                    console.set_status(status, has_errors);
                     console.refresh_favorites(cx);
                     cx.notify();
                 });

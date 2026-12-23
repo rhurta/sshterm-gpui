@@ -29,6 +29,7 @@ use sshterm_core::vault::scripts::{FavoriteScript, ScriptDetail};
 use sshterm_core::vault::{TreeNode, VaultData};
 
 use crate::i18n;
+use crate::script_check::{self, RunLog};
 use crate::scripts_dialog;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -633,6 +634,8 @@ pub struct ConsolePanel {
     pending: Option<PendingSend>,
     /// A favorite or dialog pick waiting for the Replace/Append choice.
     pending_load: Option<ScriptDetail>,
+    /// `log:` lines and outcome of the last manual run, shown by the Log button.
+    last_run: Option<RunLog>,
     /// Favorites shown as quick-load buttons under the console.
     favorites: Vec<FavoriteScript>,
     /// Carousel navigation state for the favorites row.
@@ -692,6 +695,7 @@ impl ConsolePanel {
             confirm_multi,
             pending: None,
             pending_load: None,
+            last_run: None,
             favorites,
             favorites_carousel,
             favorites_visible_count: 1,
@@ -767,7 +771,20 @@ impl ConsolePanel {
         }
     }
 
+    /// Colours the draft when it is a script (or a loaded script); plain
+    /// command text keeps the editor's own colours.
+    fn refresh_highlight(&mut self, cx: &mut Context<Self>) {
+        let colors = script_check::SyntaxColors::from_theme(cx.theme());
+        let text = self.editor.read(cx).value().to_string();
+        let decorations = script_check::decorations(&text, self.loaded.is_some(), &colors);
+        self.editor
+            .update(cx, |editor, cx| editor.set_decorations(decorations, cx));
+    }
+
     fn on_input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) {
+            self.refresh_highlight(cx);
+        }
         // Ctrl+Enter never inserts a newline; while a confirmation is up it
         // accepts it instead of queueing a second send.
         if let InputEvent::PressEnter {
@@ -1007,6 +1024,7 @@ impl ConsolePanel {
                 name: name.clone(),
             },
         );
+        self.refresh_highlight(cx);
         self.pending_load = None;
         self.pending = None;
         self.run_generation = self.run_generation.wrapping_add(1);
@@ -1044,6 +1062,7 @@ impl ConsolePanel {
         self.editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.loaded = None;
+        self.refresh_highlight(cx);
         self.run_generation = self.run_generation.wrapping_add(1);
         if self.pending_load.take().is_some() {
             self.refresh_layout(cx);
@@ -1072,6 +1091,24 @@ impl ConsolePanel {
 
     fn open_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         open_help_dialog(window, cx);
+    }
+
+    /// Static check and dry run of the draft in the editor; nothing is sent.
+    fn open_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.editor.read(cx).value().to_string();
+        let metadata = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| script_store::get(&self.scripts, &loaded.id).ok())
+            .map(|detail| detail.variables)
+            .unwrap_or_default();
+        script_check::open_check_dialog(window, cx, body, metadata);
+    }
+
+    fn open_run_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(log) = self.last_run.clone() {
+            script_check::open_run_log_dialog(window, cx, log);
+        }
     }
 
     /// Run the loaded, saved PD5 script against the single resolved target.
@@ -1157,6 +1194,7 @@ impl ConsolePanel {
 
         let script_name = run.script_name;
         let target_name = run.session_name;
+        let logs = run.logs;
         cx.spawn(async move |this, cx| {
             let result = match run.result.await {
                 Ok(result) => result,
@@ -1171,6 +1209,15 @@ impl ConsolePanel {
                     let status = script_run_finished_status(&script_name, &target_name, &result);
                     this.status_error = status.error;
                     this.status = status.message.into();
+                    this.last_run = Some(RunLog {
+                        script_name: script_name.clone(),
+                        target_name: target_name.clone(),
+                        lines: logs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone(),
+                        error: result.as_ref().err().cloned(),
+                    });
                 }
                 cx.notify();
             });
@@ -1353,6 +1400,16 @@ impl Render for ConsolePanel {
                     })),
             )
             .child(
+                Button::new("console-check-script")
+                    .xsmall()
+                    .icon(IconName::Check)
+                    .label(i18n::tr("console.check.label"))
+                    .tooltip(i18n::tr("console.check.tooltip"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_check(window, cx);
+                    })),
+            )
+            .child(
                 Button::new("console-run-script")
                     .xsmall()
                     .icon(IconName::Play)
@@ -1362,6 +1419,21 @@ impl Render for ConsolePanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_run(cx);
                     })),
+            )
+            .children(
+                self.last_run
+                    .as_ref()
+                    .filter(|run| !run.lines.is_empty() || run.error.is_some())
+                    .map(|_| {
+                        Button::new("console-run-log")
+                            .ghost()
+                            .xsmall()
+                            .label(i18n::tr("console.run_log.label"))
+                            .tooltip(i18n::tr("console.run_log.tooltip"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_run_log(window, cx);
+                            }))
+                    }),
             )
             .child(
                 Button::new("console-help")

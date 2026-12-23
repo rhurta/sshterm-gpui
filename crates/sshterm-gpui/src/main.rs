@@ -26,6 +26,7 @@ mod import_dialog;
 mod lock_screen;
 mod pane_nav;
 mod properties_panel;
+mod script_check;
 mod scripts_dialog;
 mod scripts_tree;
 mod settings_dialog;

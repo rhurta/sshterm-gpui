@@ -78,6 +78,15 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   one that contains control characters (as `send:`, `send_raw:` or a `capture:`
   command) is refused. See [docs/scripting-s3.md](docs/scripting-s3.md). The
   editor support and the progress panel (S4) are not included.
+- **S4 — Scripting: editor support (implemented).** `runner::highlight` colours
+  the console draft with theme colours (only when it looks like a script or a
+  script is loaded), `runner::analyze` reports syntax errors and likely mistakes,
+  and `runner::simulate_source` dry-runs a script with the real executor. The
+  console gets a Check button (problems, simulated output and final variables)
+  and a Log button with the `log:` lines of the last manual run; saving a script
+  reports the problems in the status line without blocking the save. The script
+  help text was rewritten for S1 to S3. See
+  [docs/scripting-s4.md](docs/scripting-s4.md).
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session
   adapter, post-login flow and prompt UI remain unimplemented.

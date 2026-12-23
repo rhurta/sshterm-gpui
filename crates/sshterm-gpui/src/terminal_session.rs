@@ -1336,7 +1336,17 @@ impl PostLoginRuntime {
 
 /// Hooks for manual script runs: interactive confirm/secret prompts are not
 /// available in the console yet and fail visibly instead of hanging.
-pub struct ManualScriptHooks;
+#[derive(Default)]
+pub struct ManualScriptHooks {
+    logs: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl ManualScriptHooks {
+    /// Collects the `log:` lines of the run in `logs`.
+    pub fn with_logs(logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        Self { logs: Some(logs) }
+    }
+}
 
 impl RunnerHooks for ManualScriptHooks {
     fn confirm<'life0, 'life1, 'async_trait>(
@@ -1370,6 +1380,24 @@ impl RunnerHooks for ManualScriptHooks {
             Err(RunnerError(format!(
                 "script requested secret {name}, which is not available"
             )))
+        })
+    }
+
+    fn log<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        message: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if let Some(logs) = &self.logs {
+                logs.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(message.to_string());
+            }
         })
     }
 }

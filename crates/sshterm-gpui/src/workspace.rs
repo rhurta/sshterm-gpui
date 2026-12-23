@@ -220,6 +220,8 @@ pub struct ManualScriptRun {
     pub session_id: String,
     pub session_name: String,
     pub result: oneshot::Receiver<Result<RunReport, String>>,
+    /// The `log:` lines written so far; complete once `result` resolves.
+    pub logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Which resources a lock must release, derived from the saved preferences.
@@ -1691,9 +1693,11 @@ impl Workspace {
         let weak_view = view.downgrade();
 
         let mut runtime = ManualScriptRuntime::new(io);
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hooks = ManualScriptHooks::with_logs(std::sync::Arc::clone(&logs));
         let (run_tx, run_rx) = oneshot::channel();
         self.rt.spawn(async move {
-            let result = runtime.run(&loaded, &ManualScriptHooks).await;
+            let result = runtime.run(&loaded, &hooks).await;
             let _ = run_tx.send(result);
         });
         let (result_tx, result_rx) = oneshot::channel();
@@ -1716,6 +1720,7 @@ impl Workspace {
             session_id: session_id.to_string(),
             session_name,
             result: result_rx,
+            logs,
         })
     }
 
