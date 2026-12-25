@@ -167,12 +167,42 @@ pub fn simulate(
     }
 }
 
+/// A saved script that `run:` can call, with everything it declares as input
+/// (its metadata merged with its `param:` lines).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryScript {
+    pub script: Script,
+    pub declarations: Vec<ScriptVariable>,
+}
+
 /// Parses `source` and dry-runs it. Declared inputs take their default (or the
-/// first choice, or a `‹name›` marker); secrets are masked.
+/// first choice, or a `‹name›` marker); secrets are masked. A called script only
+/// has the inputs its own `param:` lines declare; see `simulate_source_with_library`.
 pub fn simulate_source(
     source: &str,
     metadata: &[ScriptVariable],
     library: &HashMap<String, Script>,
+) -> Simulation {
+    let library = library
+        .iter()
+        .map(|(name, script)| {
+            (
+                name.clone(),
+                LibraryScript {
+                    script: script.clone(),
+                    declarations: script.params.clone(),
+                },
+            )
+        })
+        .collect();
+    simulate_source_with_library(source, metadata, &library)
+}
+
+/// Like `simulate_source`, with the declared inputs of every called script.
+pub fn simulate_source_with_library(
+    source: &str,
+    metadata: &[ScriptVariable],
+    library: &HashMap<String, LibraryScript>,
 ) -> Simulation {
     let script = match parse(source) {
         Ok(script) => script,
@@ -185,7 +215,7 @@ pub fn simulate_source(
     };
     let mut variables = Variables::default();
     let (declarations, _) = merge_declarations(metadata, &script);
-    let called = library.values().flat_map(|child| child.params.iter());
+    let called = library.values().flat_map(|entry| entry.declarations.iter());
     for declaration in declarations.iter().chain(called) {
         match declaration {
             ScriptVariable::Text { name, default, .. } => {
@@ -219,5 +249,9 @@ pub fn simulate_source(
             }
         }
     }
-    simulate(&script, library, variables)
+    let scripts: HashMap<String, Script> = library
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry.script.clone()))
+        .collect();
+    simulate(&script, &scripts, variables)
 }

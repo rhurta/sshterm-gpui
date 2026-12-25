@@ -29,7 +29,9 @@ pub use expr::{CmpOp, Expr, parse_expr};
 pub use highlight::{Span, TokenKind, highlight};
 pub use parse::{looks_like_script, parse};
 pub use scope::scope_script;
-pub use simulate::{SimEvent, Simulation, simulate, simulate_source};
+pub use simulate::{
+    LibraryScript, SimEvent, Simulation, simulate, simulate_source, simulate_source_with_library,
+};
 pub use value::Value;
 pub use vars::{Variables, merge_declarations, resolve_variables};
 
@@ -214,6 +216,9 @@ pub trait RunnerHooks: Send + Sync {
     /// Receives each line written by `log:` while the script runs. The lines are
     /// also collected in `RunReport::logs`.
     async fn log(&self, _message: &str) {}
+    /// Called once when the run ends, whether it succeeded, failed or was
+    /// cancelled, with the variables as they were (see `Variables::snapshot`).
+    async fn finished(&self, _variables: &[(String, String)]) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

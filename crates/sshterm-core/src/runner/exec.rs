@@ -185,7 +185,21 @@ fn count_step(steps_run: &mut usize) -> Result<(), RunnerError> {
 
 /// Execute scripts against a session. `cancelled` is checked before every step;
 /// an in-flight session operation may finish before cancellation is observed.
+/// `hooks.finished` receives the variables when the run ends, however it ends.
 pub async fn execute<S: Session + Send, H: RunnerHooks>(
+    script: &Script,
+    scripts: &HashMap<String, Script>,
+    variables: &mut Variables,
+    session: &mut S,
+    hooks: &H,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<RunReport, RunnerError> {
+    let result = execute_steps(script, scripts, variables, session, hooks, cancelled).await;
+    hooks.finished(&variables.snapshot()).await;
+    result
+}
+
+async fn execute_steps<S: Session + Send, H: RunnerHooks>(
     script: &Script,
     scripts: &HashMap<String, Script>,
     variables: &mut Variables,

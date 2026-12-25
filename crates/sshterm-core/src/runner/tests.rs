@@ -111,6 +111,14 @@ impl RunnerHooks for SimHooks {
     async fn log(&self, message: &str) {
         self.events.lock().unwrap().push(format!("log:{message}"));
     }
+
+    async fn finished(&self, variables: &[(String, String)]) {
+        let shown: Vec<String> = variables.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("finished:{}", shown.join(",")));
+    }
 }
 
 async fn run(
@@ -2222,7 +2230,7 @@ fn log_reaches_the_hooks_and_the_report_in_order() {
     );
     let report = result.unwrap();
     assert_eq!(report.logs, ["0:a", "1:b"]);
-    assert_eq!(hook_events, ["log:0:a", "log:1:b"]);
+    assert_eq!(hook_events, ["log:0:a", "log:1:b", "finished:"]);
     assert_eq!(events, ["send:s0", "send:s1"]);
 
     let mut secrets = Variables::default();
@@ -2230,7 +2238,8 @@ fn log_reaches_the_hooks_and_the_report_in_order() {
     secrets.protect("pw");
     let (result, _, hook_events) = run_logged("log: {{pw}}", &mut secrets);
     assert!(result.is_err());
-    assert!(hook_events.is_empty());
+    // Nothing was logged; the run still reports its (masked) variables.
+    assert_eq!(hook_events, ["finished:pw=••••••"]);
 }
 
 #[test]
@@ -2995,4 +3004,81 @@ fn variable_snapshots_are_sorted_masked_and_bounded() {
     assert!(snapshot[0].1.ends_with('…'));
     assert_eq!(snapshot[1].1, "[x, y]");
     assert_eq!(snapshot[2].1, "••••••");
+}
+
+// ---------------------------------------------------------------------------
+// S4 (second stage): variables at the end of a run and a library in the simulation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_finished_hook_receives_the_variables_however_the_run_ends() {
+    let mut variables = Variables::default();
+    variables.insert("pw", "classified");
+    variables.protect("pw");
+    let (result, _, hook_events) = run_logged("set: a = '1'\nappend: l = 'x'", &mut variables);
+    result.unwrap();
+    assert_eq!(hook_events, ["finished:a=1,l=[x],pw=••••••"]);
+
+    let mut variables = Variables::default();
+    let (result, _, hook_events) =
+        run_logged("set: a = '2'\nfail: stop\nset: a = '3'", &mut variables);
+    assert!(result.is_err());
+    assert_eq!(hook_events, ["finished:a=2"]);
+
+    let mut variables = Variables::default();
+    let (result, _, hook_events) = run_logged("set: n = missing", &mut variables);
+    assert!(result.is_err());
+    assert_eq!(hook_events, ["finished:"]);
+}
+
+#[test]
+fn the_finished_hook_sees_a_cancelled_run() {
+    let script = parse("set: a = '1'\nsend: x").unwrap();
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(true);
+    let report = futures_block(run(
+        &script,
+        &mut session,
+        &hooks,
+        &mut variables,
+        &cancelled,
+    ))
+    .unwrap();
+    assert_eq!(report.steps, vec![StepStatus::Cancelled]);
+    assert_eq!(hooks.events.lock().unwrap().as_slice(), ["finished:"]);
+}
+
+#[test]
+fn simulation_seeds_the_metadata_inputs_of_called_scripts() {
+    let child = LibraryScript {
+        script: parse("send: child {{mode}} {{token}}").unwrap(),
+        declarations: vec![
+            ScriptVariable::Text {
+                name: "mode".into(),
+                label: String::new(),
+                required: false,
+                default: "safe".into(),
+            },
+            ScriptVariable::Secret {
+                name: "token".into(),
+                label: String::new(),
+                required: true,
+            },
+        ],
+    };
+    let library = HashMap::from([(String::from("child"), child)]);
+    let result = simulate_source_with_library("run: child\nsend: {{mode}}", &[], &library);
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Send("child safe ••••••".into()),
+            SimEvent::Send("safe".into()),
+        ]
+    );
+    // Without the library the call cannot be resolved.
+    let result = simulate_source_with_library("run: child", &[], &HashMap::new());
+    assert!(result.error.unwrap().contains("unknown script"));
 }
