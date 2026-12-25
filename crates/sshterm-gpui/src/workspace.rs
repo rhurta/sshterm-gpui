@@ -59,8 +59,8 @@ use crate::settings_dialog;
 use crate::sftp_panel::SftpPanel;
 use crate::terminal_panel::{EmptyPanel, TerminalPanel};
 use crate::terminal_session::{
-    ManualScriptHooks, ManualScriptRuntime, POST_LOGIN_READINESS_TIMEOUT, PostLoginConfig,
-    PostLoginHooks, PostLoginRuntime, SessionIo, ViewNotices, load_manual_script,
+    ManualRunInfo, ManualScriptHooks, ManualScriptRuntime, POST_LOGIN_READINESS_TIMEOUT,
+    PostLoginConfig, PostLoginHooks, PostLoginRuntime, SessionIo, ViewNotices, load_manual_script,
     load_post_login_scripts, pump_with_output,
 };
 use crate::theme::{self, terminal_theme};
@@ -220,8 +220,8 @@ pub struct ManualScriptRun {
     pub session_id: String,
     pub session_name: String,
     pub result: oneshot::Receiver<Result<RunReport, String>>,
-    /// The `log:` lines written so far; complete once `result` resolves.
-    pub logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The `log:` lines and final variables; complete once `result` resolves.
+    pub info: std::sync::Arc<std::sync::Mutex<ManualRunInfo>>,
 }
 
 /// Which resources a lock must release, derived from the saved preferences.
@@ -1693,8 +1693,8 @@ impl Workspace {
         let weak_view = view.downgrade();
 
         let mut runtime = ManualScriptRuntime::new(io);
-        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let hooks = ManualScriptHooks::with_logs(std::sync::Arc::clone(&logs));
+        let info = std::sync::Arc::new(std::sync::Mutex::new(ManualRunInfo::default()));
+        let hooks = ManualScriptHooks::with_info(std::sync::Arc::clone(&info));
         let (run_tx, run_rx) = oneshot::channel();
         self.rt.spawn(async move {
             let result = runtime.run(&loaded, &hooks).await;
@@ -1720,7 +1720,7 @@ impl Workspace {
             session_id: session_id.to_string(),
             session_name,
             result: result_rx,
-            logs,
+            info,
         })
     }
 

@@ -53,15 +53,26 @@ stopped it, if any.
 ## In the console
 
 - **Check** opens a dialog with the problems, the simulation (omitted when there is a syntax error) and the
-  final variables. It works on the text in the editor with the metadata of the loaded script. `run:` scripts
-  are not resolved yet: a script that calls another one stops with `unknown script` in the simulation.
-- **Log** appears after a manual run that wrote `log:` lines or failed, and shows them with the error, if any.
-  `ManualScriptHooks` collects the lines, so they survive a failed run.
+  final variables. It works on the text in the editor with the metadata of the loaded script. The saved scripts
+  are the library: `run:` is resolved in the simulation (each called script contributes its declared inputs)
+  and an unknown name is reported as a warning.
+- **Under the editor** the first three problems of the draft are listed as you type (red for errors, amber for
+  warnings, with a count of the rest), only while the draft looks like a script or a script is loaded. The
+  analysis there does not know the library, so it does not warn about unknown `run:` names; Check does.
+- **Log** appears after a manual run and shows the `log:` lines, the error if there was one, and the variables as
+  they were when the run ended (secrets masked). `ManualScriptHooks` collects them through
+  `RunnerHooks::log` and `RunnerHooks::finished`, so they survive a failed or cancelled run.
 - **Saving** a script reports the number of problems and the first one in the console status line (red when
   any is an error). The save is never blocked.
 - The **script help** text was rewritten to describe S1 to S3.
 
+## Hooks
+
+`RunnerHooks::finished(variables)` is called once when a run ends (success, error or cancellation) with
+`Variables::snapshot()`. `runner::LibraryScript` (a script plus its declared inputs) and
+`simulate_source_with_library` let the host give the dry run the whole library.
+
 ## Not included
 
-A progress panel that updates while the script runs (the log is shown after it ends), a live variables
-inspector for real runs, live diagnostics under the editor and resolving `run:` in the simulation.
+A progress panel that updates while the script runs (the log and the variables are shown after it ends) and
+interactive `confirm:` and `secret:` in manual runs.

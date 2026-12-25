@@ -15,7 +15,8 @@ use gpui_kit::{
     App, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement as _, Styled, Window, div, px,
 };
 use sshterm_core::runner::{
-    self, AnalysisContext, Diagnostic, Severity, SimEvent, Simulation, Span, TokenKind,
+    self, AnalysisContext, Diagnostic, LibraryScript, Severity, SimEvent, Simulation, Span,
+    TokenKind,
 };
 use sshterm_core::vault::scripts::ScriptVariable;
 
@@ -28,6 +29,8 @@ pub struct RunLog {
     pub script_name: String,
     pub target_name: String,
     pub lines: Vec<String>,
+    /// Variables at the end of the run (secrets masked).
+    pub variables: Vec<(String, String)>,
     pub error: Option<String>,
 }
 
@@ -133,14 +136,20 @@ pub struct CheckReport {
     pub simulation: Option<Simulation>,
 }
 
-pub fn check(body: &str, metadata: &[ScriptVariable]) -> CheckReport {
+pub fn check(
+    body: &str,
+    metadata: &[ScriptVariable],
+    library: &HashMap<String, LibraryScript>,
+) -> CheckReport {
     let context = AnalysisContext {
         declared: metadata.to_vec(),
+        library: Some(library.keys().cloned().collect()),
         ..AnalysisContext::default()
     };
     let diagnostics = runner::analyze(body, &context);
     let has_error = diagnostics.iter().any(|d| d.severity == Severity::Error);
-    let simulation = (!has_error).then(|| runner::simulate_source(body, metadata, &HashMap::new()));
+    let simulation =
+        (!has_error).then(|| runner::simulate_source_with_library(body, metadata, library));
     CheckReport {
         diagnostics,
         simulation,
@@ -187,8 +196,9 @@ pub fn open_check_dialog(
     cx: &mut App,
     body: String,
     metadata: Vec<ScriptVariable>,
+    library: HashMap<String, LibraryScript>,
 ) {
-    let report = check(&body, &metadata);
+    let report = check(&body, &metadata, &library);
     window.open_dialog(cx, move |dialog, window, cx| {
         let (_, height) = theme::dialog_size(window.viewport_size());
         let colors = cx.theme().clone();
@@ -279,6 +289,15 @@ pub fn open_run_log_dialog(window: &mut Window, cx: &mut App, log: RunLog) {
                 colors.danger,
             ));
         }
+        if !log.variables.is_empty() {
+            content = content.child(section(
+                i18n::tr("console.check.variables"),
+                colors.muted_foreground,
+            ));
+            for (name, value) in &log.variables {
+                content = content.child(line(format!("{name} = {value}"), colors.foreground));
+            }
+        }
         dialog
             .title(i18n::tr_with(
                 "console.run_log.title",
@@ -330,11 +349,11 @@ mod tests {
 
     #[test]
     fn check_reports_problems_and_skips_the_simulation_on_errors() {
-        let broken = check("send: ok\nif: x", &[]);
+        let broken = check("send: ok\nif: x", &[], &HashMap::new());
         assert_eq!(broken.diagnostics.len(), 1);
         assert!(broken.simulation.is_none());
 
-        let fine = check("param: n default=2\nsend: echo {{n}}", &[]);
+        let fine = check("param: n default=2\nsend: echo {{n}}", &[], &HashMap::new());
         assert!(fine.diagnostics.is_empty());
         let simulation = fine.simulation.unwrap();
         assert_eq!(
@@ -345,10 +364,24 @@ mod tests {
 
     #[test]
     fn warnings_do_not_block_the_simulation() {
-        let report = check("send: {{somewhere}}", &[]);
+        let report = check("send: {{somewhere}}", &[], &HashMap::new());
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].severity, Severity::Warning);
         assert!(report.simulation.is_some());
+    }
+
+    #[test]
+    fn a_called_script_is_resolved_from_the_library() {
+        let library = HashMap::from([(
+            "Tools/no-paging".to_string(),
+            LibraryScript {
+                script: runner::parse("send: terminal length 0").unwrap(),
+                declarations: Vec::new(),
+            },
+        )]);
+        let report = check("run: Tools/no-paging\nrun: Tools/other", &[], &library);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(report.diagnostics[0].message.contains("unknown script"));
     }
 
     #[test]

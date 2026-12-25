@@ -84,8 +84,11 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   and `runner::simulate_source` dry-runs a script with the real executor. The
   console gets a Check button (problems, simulated output and final variables)
   and a Log button with the `log:` lines of the last manual run; saving a script
-  reports the problems in the status line without blocking the save. The script
-  help text was rewritten for S1 to S3. See
+  reports the problems in the status line without blocking the save. The first
+  problems of the draft are listed under the editor as it changes, `run:` is
+  resolved in the simulation, and the Log dialog also shows the variables at the
+  end of the run (`RunnerHooks::finished`). The script help text was rewritten
+  for S1 to S3. See
   [docs/scripting-s4.md](docs/scripting-s4.md).
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session

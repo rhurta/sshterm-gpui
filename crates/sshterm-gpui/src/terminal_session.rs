@@ -583,6 +583,57 @@ pub fn load_manual_script(
     load_library_scripts(state, script_id, "script")
 }
 
+/// Every saved script by display name, parsed, with its declared inputs (metadata
+/// merged with `param:` lines). Scripts that do not parse are left out.
+fn saved_scripts(
+    state: &ScriptsState,
+    exclude_id: Option<&str>,
+) -> HashMap<String, PostLoginLibraryScript> {
+    let mut library = HashMap::new();
+    let mut summaries = Vec::new();
+    if let Ok(tree) = script_store::tree(state) {
+        collect_script_summaries(&tree, &mut summaries);
+    }
+    for (id, name) in summaries {
+        if exclude_id == Some(id.as_str()) {
+            continue;
+        }
+        if let Ok(detail) = script_store::get(state, &id) {
+            let Ok(script) = runner::parse(&detail.body) else {
+                continue;
+            };
+            let (declarations, _) = runner::merge_declarations(&detail.variables, &script);
+            library.insert(
+                name,
+                PostLoginLibraryScript {
+                    script,
+                    declarations,
+                },
+            );
+        }
+    }
+    library
+}
+
+/// The saved scripts a `run:` step can call, for the console's dry run.
+pub fn simulation_library(
+    state: &ScriptsState,
+    exclude_id: Option<&str>,
+) -> HashMap<String, runner::LibraryScript> {
+    saved_scripts(state, exclude_id)
+        .into_iter()
+        .map(|(name, entry)| {
+            (
+                name,
+                runner::LibraryScript {
+                    script: entry.script,
+                    declarations: entry.declarations,
+                },
+            )
+        })
+        .collect()
+}
+
 fn load_library_scripts(
     state: &ScriptsState,
     script_id: &str,
@@ -605,29 +656,7 @@ fn load_library_scripts(
     )
     .map_err(|error| format!("{label} \"{}\" variables failed: {error}", detail.name))?;
 
-    let mut library = HashMap::new();
-    let mut summaries = Vec::new();
-    if let Ok(tree) = script_store::tree(state) {
-        collect_script_summaries(&tree, &mut summaries);
-    }
-    for (id, name) in summaries {
-        if id == script_id {
-            continue;
-        }
-        if let Ok(detail) = script_store::get(state, &id) {
-            let Ok(script) = runner::parse(&detail.body) else {
-                continue;
-            };
-            let (declarations, _) = runner::merge_declarations(&detail.variables, &script);
-            library.insert(
-                name,
-                PostLoginLibraryScript {
-                    script,
-                    declarations,
-                },
-            );
-        }
-    }
+    let mut library = saved_scripts(state, Some(script_id));
     // Keep the selected script available to nested `run:` steps by its display
     // name, but never expose its stable id as a name lookup. Its declarations
     // are already resolved into `variables`, so the alias stays unscoped.
@@ -1336,15 +1365,29 @@ impl PostLoginRuntime {
 
 /// Hooks for manual script runs: interactive confirm/secret prompts are not
 /// available in the console yet and fail visibly instead of hanging.
+/// What a manual run reports besides its result: the `log:` lines and the
+/// variables at the end. Filled while the run goes on, complete once it ends.
+#[derive(Clone, Debug, Default)]
+pub struct ManualRunInfo {
+    pub logs: Vec<String>,
+    pub variables: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub struct ManualScriptHooks {
-    logs: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    info: Option<Arc<Mutex<ManualRunInfo>>>,
 }
 
 impl ManualScriptHooks {
-    /// Collects the `log:` lines of the run in `logs`.
-    pub fn with_logs(logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
-        Self { logs: Some(logs) }
+    /// Collects the `log:` lines and the final variables of the run in `info`.
+    pub fn with_info(info: Arc<Mutex<ManualRunInfo>>) -> Self {
+        Self { info: Some(info) }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut ManualRunInfo)) {
+        if let Some(info) = &self.info {
+            change(&mut info.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        }
     }
 }
 
@@ -1393,11 +1436,21 @@ impl RunnerHooks for ManualScriptHooks {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if let Some(logs) = &self.logs {
-                logs.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(message.to_string());
-            }
+            self.update(|info| info.logs.push(message.to_string()));
+        })
+    }
+
+    fn finished<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        variables: &'life1 [(String, String)],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.update(|info| info.variables = variables.to_vec());
         })
     }
 }

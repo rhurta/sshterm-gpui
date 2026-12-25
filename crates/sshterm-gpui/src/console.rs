@@ -18,11 +18,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, WindowExt, h_flex, v_flex};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, relative,
 };
-use sshterm_core::runner::RunReport;
+use sshterm_core::runner::{self, RunReport};
 use sshterm_core::script_store::{self, ScriptsState};
 use sshterm_core::session::SessionManager;
 use sshterm_core::vault::scripts::{FavoriteScript, ScriptDetail};
@@ -636,6 +636,10 @@ pub struct ConsolePanel {
     pending_load: Option<ScriptDetail>,
     /// `log:` lines and outcome of the last manual run, shown by the Log button.
     last_run: Option<RunLog>,
+    /// Problems found live in the draft, shown under the editor.
+    diagnostics: Vec<runner::Diagnostic>,
+    /// Inputs declared by the loaded script's metadata.
+    loaded_variables: Vec<sshterm_core::vault::scripts::ScriptVariable>,
     /// Favorites shown as quick-load buttons under the console.
     favorites: Vec<FavoriteScript>,
     /// Carousel navigation state for the favorites row.
@@ -696,6 +700,8 @@ impl ConsolePanel {
             pending: None,
             pending_load: None,
             last_run: None,
+            diagnostics: Vec::new(),
+            loaded_variables: Vec::new(),
             favorites,
             favorites_carousel,
             favorites_visible_count: 1,
@@ -777,6 +783,17 @@ impl ConsolePanel {
         let colors = script_check::SyntaxColors::from_theme(cx.theme());
         let text = self.editor.read(cx).value().to_string();
         let decorations = script_check::decorations(&text, self.loaded.is_some(), &colors);
+        self.diagnostics = if decorations.is_empty() {
+            Vec::new()
+        } else {
+            runner::analyze(
+                &text,
+                &runner::AnalysisContext {
+                    declared: self.loaded_variables.clone(),
+                    ..runner::AnalysisContext::default()
+                },
+            )
+        };
         self.editor
             .update(cx, |editor, cx| editor.set_decorations(decorations, cx));
     }
@@ -986,6 +1003,7 @@ impl ConsolePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.loaded_variables = detail.variables.clone();
         if self.editor.read(cx).value().trim().is_empty() {
             self.apply_loaded(detail, LoadHow::Replace, window, cx);
         } else {
@@ -1062,6 +1080,7 @@ impl ConsolePanel {
         self.editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.loaded = None;
+        self.loaded_variables.clear();
         self.refresh_highlight(cx);
         self.run_generation = self.run_generation.wrapping_add(1);
         if self.pending_load.take().is_some() {
@@ -1102,7 +1121,77 @@ impl ConsolePanel {
             .and_then(|loaded| script_store::get(&self.scripts, &loaded.id).ok())
             .map(|detail| detail.variables)
             .unwrap_or_default();
-        script_check::open_check_dialog(window, cx, body, metadata);
+        let library = crate::terminal_session::simulation_library(
+            &self.scripts,
+            self.loaded.as_ref().map(|loaded| loaded.id.as_str()),
+        );
+        script_check::open_check_dialog(window, cx, body, metadata, library);
+    }
+
+    /// Built outside `render`: that function is already very large, and in debug
+    /// builds every element it creates adds to its stack frame (Windows gives the
+    /// main thread only 1 MiB).
+    #[inline(never)]
+    fn check_button(&self, cx: &Context<Self>) -> AnyElement {
+        Button::new("console-check-script")
+            .xsmall()
+            .icon(IconName::Check)
+            .label(i18n::tr("console.check.label"))
+            .tooltip(i18n::tr("console.check.tooltip"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_check(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The Log button, present after a manual run.
+    #[inline(never)]
+    fn run_log_button(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        self.last_run
+            .as_ref()
+            .filter(|run| !run.lines.is_empty() || run.error.is_some() || !run.variables.is_empty())
+            .map(|_| {
+                Button::new("console-run-log")
+                    .ghost()
+                    .xsmall()
+                    .label(i18n::tr("console.run_log.label"))
+                    .tooltip(i18n::tr("console.run_log.tooltip"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_run_log(window, cx);
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    /// The first problems of the draft, under the editor.
+    #[inline(never)]
+    fn diagnostics_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.diagnostics.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let mut strip = v_flex().pt_1().text_size(px(theme::text::META));
+        for diagnostic in self.diagnostics.iter().take(3) {
+            let color = match diagnostic.severity {
+                runner::Severity::Error => theme.danger,
+                runner::Severity::Warning => theme.warning,
+            };
+            strip = strip.child(
+                div()
+                    .truncate()
+                    .text_color(color)
+                    .child(diagnostic.to_string()),
+            );
+        }
+        let hidden = self.diagnostics.len().saturating_sub(3);
+        if hidden > 0 {
+            strip = strip.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(i18n::tr_with("console.diagnostics.more", "count", hidden)),
+            );
+        }
+        Some(strip.into_any_element())
     }
 
     fn open_run_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1194,7 +1283,7 @@ impl ConsolePanel {
 
         let script_name = run.script_name;
         let target_name = run.session_name;
-        let logs = run.logs;
+        let info = run.info;
         cx.spawn(async move |this, cx| {
             let result = match run.result.await {
                 Ok(result) => result,
@@ -1209,13 +1298,15 @@ impl ConsolePanel {
                     let status = script_run_finished_status(&script_name, &target_name, &result);
                     this.status_error = status.error;
                     this.status = status.message.into();
+                    let info = info
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
                     this.last_run = Some(RunLog {
                         script_name: script_name.clone(),
                         target_name: target_name.clone(),
-                        lines: logs
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone(),
+                        lines: info.logs,
+                        variables: info.variables,
                         error: result.as_ref().err().cloned(),
                     });
                 }
@@ -1399,16 +1490,7 @@ impl Render for ConsolePanel {
                         this.focus_editor(window, cx);
                     })),
             )
-            .child(
-                Button::new("console-check-script")
-                    .xsmall()
-                    .icon(IconName::Check)
-                    .label(i18n::tr("console.check.label"))
-                    .tooltip(i18n::tr("console.check.tooltip"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_check(window, cx);
-                    })),
-            )
+            .child(self.check_button(cx))
             .child(
                 Button::new("console-run-script")
                     .xsmall()
@@ -1420,21 +1502,7 @@ impl Render for ConsolePanel {
                         this.start_run(cx);
                     })),
             )
-            .children(
-                self.last_run
-                    .as_ref()
-                    .filter(|run| !run.lines.is_empty() || run.error.is_some())
-                    .map(|_| {
-                        Button::new("console-run-log")
-                            .ghost()
-                            .xsmall()
-                            .label(i18n::tr("console.run_log.label"))
-                            .tooltip(i18n::tr("console.run_log.tooltip"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_run_log(window, cx);
-                            }))
-                    }),
-            )
+            .children(self.run_log_button(cx))
             .child(
                 Button::new("console-help")
                     .ghost()
@@ -1652,13 +1720,19 @@ impl Render for ConsolePanel {
             .min_h_0()
             .min_w_0()
             .child(
-                v_flex().flex_1().min_h_0().px_2().pt_1().child(
-                    Textarea::new(&self.editor)
-                        .flex_1()
-                        .min_h_0()
-                        .text_size(px(theme::text::CONTROL))
-                        .aria_label(i18n::tr("console.aria_input")),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .pt_1()
+                    .child(
+                        Textarea::new(&self.editor)
+                            .flex_1()
+                            .min_h_0()
+                            .text_size(px(theme::text::CONTROL))
+                            .aria_label(i18n::tr("console.aria_input")),
+                    )
+                    .children(self.diagnostics_strip(cx)),
             )
             .child({
                 let draft_empty = self.editor.read(cx).value().trim().is_empty();
