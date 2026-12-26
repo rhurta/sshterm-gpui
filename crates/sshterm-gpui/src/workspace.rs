@@ -222,6 +222,8 @@ pub struct ManualScriptRun {
     pub result: oneshot::Receiver<Result<RunReport, String>>,
     /// The `log:` lines and final variables; complete once `result` resolves.
     pub info: std::sync::Arc<std::sync::Mutex<ManualRunInfo>>,
+    /// Questions the script asks (`confirm:`, `secret:`); the console answers them.
+    pub prompts: futures::channel::mpsc::UnboundedReceiver<crate::script_prompts::ScriptPrompt>,
 }
 
 /// Which resources a lock must release, derived from the saved preferences.
@@ -1694,7 +1696,9 @@ impl Workspace {
 
         let mut runtime = ManualScriptRuntime::new(io);
         let info = std::sync::Arc::new(std::sync::Mutex::new(ManualRunInfo::default()));
-        let hooks = ManualScriptHooks::with_info(std::sync::Arc::clone(&info));
+        let (prompt_tx, prompt_rx) = futures::channel::mpsc::unbounded();
+        let hooks =
+            ManualScriptHooks::with_info(std::sync::Arc::clone(&info)).with_prompts(prompt_tx);
         let (run_tx, run_rx) = oneshot::channel();
         self.rt.spawn(async move {
             let result = runtime.run(&loaded, &hooks).await;
@@ -1721,6 +1725,7 @@ impl Workspace {
             session_name,
             result: result_rx,
             info,
+            prompts: prompt_rx,
         })
     }
 

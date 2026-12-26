@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::carousel::{Carousel, CarouselContent, CarouselItem, CarouselState};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
@@ -1203,7 +1204,7 @@ impl ConsolePanel {
     /// Run the loaded, saved PD5 script against the single resolved target.
     /// Unsaved editor edits are deliberately ignored: the saved library copy
     /// is what the runner loads.
-    fn start_run(&mut self, cx: &mut Context<Self>) {
+    fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running || self.sending || self.pending.is_some() {
             return;
         }
@@ -1232,7 +1233,7 @@ impl ConsolePanel {
             .next()
             .expect("run_block requires one target");
         match script_store::get(&self.scripts, &loaded.id) {
-            Ok(detail) => self.begin_script_run(detail, target, cx),
+            Ok(detail) => self.begin_script_run(detail, target, window, cx),
             Err(_) => {
                 self.status_error = true;
                 self.status = i18n::tr("console.status.script_not_saved").into();
@@ -1245,6 +1246,7 @@ impl ConsolePanel {
         &mut self,
         detail: ScriptDetail,
         target: ConsoleSession,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let started = self.workspace.update(cx, |workspace, cx| {
@@ -1284,6 +1286,21 @@ impl ConsolePanel {
         let script_name = run.script_name;
         let target_name = run.session_name;
         let info = run.info;
+        // The script's `confirm:` and `secret:` questions are answered in dialogs.
+        // When the window is gone a question is dropped, which stops the run.
+        let mut prompts = run.prompts;
+        let window_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            while let Some(prompt) = prompts.next().await {
+                let shown = cx.update_window(window_handle, |_, window, cx| {
+                    crate::script_prompts::open(prompt, window, cx);
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let result = match run.result.await {
                 Ok(result) => result,
@@ -1498,8 +1515,8 @@ impl Render for ConsolePanel {
                     .label(i18n::tr("console.run_script"))
                     .tooltip(i18n::tr("console.run_script"))
                     .disabled(!can_run)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_run(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start_run(window, cx);
                     })),
             )
             .children(self.run_log_button(cx))

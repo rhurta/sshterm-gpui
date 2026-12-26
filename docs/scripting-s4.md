@@ -74,5 +74,19 @@ stopped it, if any.
 
 ## Not included
 
-A progress panel that updates while the script runs (the log and the variables are shown after it ends) and
-interactive `confirm:` and `secret:` in manual runs.
+A progress panel that updates while the script runs (the log and the variables are shown after it ends).
+
+## `confirm:` and `secret:` in manual runs
+
+A script run from the console can now ask questions while it runs:
+
+- `confirm: text` opens a yes/no dialog with the text. **Continue** goes on; **Cancel**, Escape or the close button
+  answer no and stop the run with `script confirmation declined`.
+- `secret: name [prompt]` opens a dialog with a masked field (the prompt, or `Value for name`). **Use** gives the
+  value to the script; dismissing the dialog stops the run with `secret unavailable: name`. The value is not kept
+  by the console and, as before, can only be interpolated by `send` and `send_raw`.
+
+How it works: the runner is on another thread, so `ManualScriptHooks` sends a `ScriptPrompt` (with a reply
+channel) to the console, which shows it in `script_prompts.rs`. Dialogs are answered one at a time, in order. If the
+window disappears or the dialog is dropped without an answer, the hook fails and the run ends with an error.
+`ManualScriptHooks` created without a prompt channel keeps refusing both operations.

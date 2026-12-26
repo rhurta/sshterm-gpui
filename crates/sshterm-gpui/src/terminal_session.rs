@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use gpui_kit::{App, WeakEntity};
+
+use crate::script_prompts::ScriptPrompt;
 use sshterm_core::runner::{
     self, ExpectOutcome, ExpectPattern, OutputBuffer, RunReport, RunnerError, RunnerHooks, Script,
     Variables,
@@ -1376,12 +1378,26 @@ pub struct ManualRunInfo {
 #[derive(Default)]
 pub struct ManualScriptHooks {
     info: Option<Arc<Mutex<ManualRunInfo>>>,
+    /// Where `confirm:` and `secret:` questions go to be shown to the user.
+    prompts: Option<futures::channel::mpsc::UnboundedSender<ScriptPrompt>>,
 }
 
 impl ManualScriptHooks {
     /// Collects the `log:` lines and the final variables of the run in `info`.
     pub fn with_info(info: Arc<Mutex<ManualRunInfo>>) -> Self {
-        Self { info: Some(info) }
+        Self {
+            info: Some(info),
+            prompts: None,
+        }
+    }
+
+    /// Lets the script ask `confirm:` and `secret:` questions through `prompts`.
+    pub fn with_prompts(
+        mut self,
+        prompts: futures::channel::mpsc::UnboundedSender<ScriptPrompt>,
+    ) -> Self {
+        self.prompts = Some(prompts);
+        self
     }
 
     fn update(&self, change: impl FnOnce(&mut ManualRunInfo)) {
@@ -1394,7 +1410,7 @@ impl ManualScriptHooks {
 impl RunnerHooks for ManualScriptHooks {
     fn confirm<'life0, 'life1, 'async_trait>(
         &'life0 self,
-        _prompt: &'life1 str,
+        prompt: &'life1 str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, RunnerError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -1402,16 +1418,28 @@ impl RunnerHooks for ManualScriptHooks {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            Err(RunnerError(
-                "script requested confirmation, which is not available".into(),
-            ))
+            let Some(prompts) = &self.prompts else {
+                return Err(RunnerError(
+                    "script requested confirmation, which is not available".into(),
+                ));
+            };
+            let (reply, answer) = futures::channel::oneshot::channel();
+            prompts
+                .unbounded_send(ScriptPrompt::Confirm {
+                    prompt: prompt.to_string(),
+                    reply,
+                })
+                .map_err(|_| RunnerError("the confirmation could not be shown".into()))?;
+            answer
+                .await
+                .map_err(|_| RunnerError("the confirmation was closed without an answer".into()))
         })
     }
 
     fn secret<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         name: &'life1 str,
-        _prompt: &'life2 str,
+        prompt: &'life2 str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, RunnerError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -1420,9 +1448,22 @@ impl RunnerHooks for ManualScriptHooks {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            Err(RunnerError(format!(
-                "script requested secret {name}, which is not available"
-            )))
+            let Some(prompts) = &self.prompts else {
+                return Err(RunnerError(format!(
+                    "script requested secret {name}, which is not available"
+                )));
+            };
+            let (reply, answer) = futures::channel::oneshot::channel();
+            prompts
+                .unbounded_send(ScriptPrompt::Secret {
+                    name: name.to_string(),
+                    prompt: prompt.to_string(),
+                    reply,
+                })
+                .map_err(|_| RunnerError(format!("secret {name} could not be requested")))?;
+            answer
+                .await
+                .map_err(|_| RunnerError(format!("secret {name} was not entered")))
         })
     }
 
@@ -1792,14 +1833,17 @@ mod post_login_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use crate::script_prompts::ScriptPrompt;
+    use futures::StreamExt as _;
     use sshterm_core::runner::{
         self, ExpectPattern, RunReport, RunnerError, RunnerHooks, Variables,
     };
     use sshterm_core::session::SessionEvent;
 
     use super::{
-        LoadedPostLoginScript, PostLoginConfig, PostLoginLibraryScript, PostLoginRuntime,
-        PostLoginTap, PostLoginWriter, TapWait, ViewNotices, WaitOutcome, feed_post_login_tap,
+        LoadedPostLoginScript, ManualScriptHooks, PostLoginConfig, PostLoginLibraryScript,
+        PostLoginRuntime, PostLoginTap, PostLoginWriter, TapWait, ViewNotices, WaitOutcome,
+        feed_post_login_tap,
     };
 
     struct RecordingWriter {
@@ -2545,6 +2589,81 @@ mod post_login_tests {
             *remote_attempts.lock().unwrap(),
             vec!["logged-in\n".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn manual_hooks_without_a_prompt_channel_refuse_questions() {
+        let hooks = ManualScriptHooks::default();
+        assert!(hooks.confirm("sure?").await.is_err());
+        assert!(hooks.secret("pw", "Password").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_hooks_forward_questions_and_return_the_answers() {
+        let (prompts, mut incoming) = futures::channel::mpsc::unbounded();
+        let hooks = ManualScriptHooks::default().with_prompts(prompts);
+        let answering = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(prompt) = incoming.next().await {
+                match prompt {
+                    ScriptPrompt::Confirm { prompt, reply } => {
+                        seen.push(format!("confirm:{prompt}"));
+                        let _ = reply.send(prompt == "go?");
+                    }
+                    ScriptPrompt::Secret {
+                        name,
+                        prompt,
+                        reply,
+                    } => {
+                        seen.push(format!("secret:{name}:{prompt}"));
+                        let _ = reply.send(if name == "pw" {
+                            Some("hunter2".to_string())
+                        } else {
+                            None
+                        });
+                    }
+                }
+            }
+            seen
+        });
+        assert!(hooks.confirm("go?").await.unwrap());
+        assert!(!hooks.confirm("stop?").await.unwrap());
+        assert_eq!(
+            hooks.secret("pw", "Password").await.unwrap().as_deref(),
+            Some("hunter2")
+        );
+        assert_eq!(hooks.secret("other", "x").await.unwrap(), None);
+        drop(hooks);
+        assert_eq!(
+            answering.await.unwrap(),
+            [
+                "confirm:go?",
+                "confirm:stop?",
+                "secret:pw:Password",
+                "secret:other:x"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_dropped_unanswered_fails_the_hook() {
+        let (prompts, mut incoming) = futures::channel::mpsc::unbounded();
+        let hooks = ManualScriptHooks::default().with_prompts(prompts);
+        let dropper = tokio::spawn(async move {
+            while let Some(prompt) = incoming.next().await {
+                drop(prompt);
+            }
+        });
+        assert!(hooks.confirm("go?").await.is_err());
+        assert!(hooks.secret("pw", "x").await.is_err());
+        drop(hooks);
+        dropper.await.unwrap();
+
+        // With the receiver gone, sending fails right away.
+        let (prompts, incoming) = futures::channel::mpsc::unbounded();
+        drop(incoming);
+        let hooks = ManualScriptHooks::default().with_prompts(prompts);
+        assert!(hooks.confirm("go?").await.is_err());
     }
 
     #[tokio::test]

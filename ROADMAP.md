@@ -87,8 +87,9 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   reports the problems in the status line without blocking the save. The first
   problems of the draft are listed under the editor as it changes, `run:` is
   resolved in the simulation, and the Log dialog also shows the variables at the
-  end of the run (`RunnerHooks::finished`). The script help text was rewritten
-  for S1 to S3. See
+  end of the run (`RunnerHooks::finished`). Manual runs can use `confirm:` and
+  `secret:`: the console asks them in dialogs (`script_prompts.rs`). The script
+  help text was rewritten for S1 to S3. See
   [docs/scripting-s4.md](docs/scripting-s4.md).
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session
