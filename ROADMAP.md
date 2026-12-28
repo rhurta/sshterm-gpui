@@ -89,7 +89,9 @@ The daily-productivity work lands in approval-gated milestones, one at a time.
   resolved in the simulation, and the Log dialog also shows the variables at the
   end of the run (`RunnerHooks::finished`). Manual runs can use `confirm:` and
   `secret:`: the console asks them in dialogs (`script_prompts.rs`). The script
-  help text was rewritten for S1 to S3. See
+  help text was rewritten for S1 to S3. The console and a new selectable Log are
+  now tabs of the dock's bottom area, and `width:` plus an echo strip that
+  survives wrapped commands keep captures independent of the window size. See
   [docs/scripting-s4.md](docs/scripting-s4.md).
 - **PD6 — Post-login and GPUI session integration (not implemented).** The PD5
   core runner/script-variable foundation is in place, but the GPUI session

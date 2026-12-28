@@ -59,9 +59,9 @@ stopped it, if any.
 - **Under the editor** the first three problems of the draft are listed as you type (red for errors, amber for
   warnings, with a count of the rest), only while the draft looks like a script or a script is loaded. The
   analysis there does not know the library, so it does not warn about unknown `run:` names; Check does.
-- **Log** appears after a manual run and shows the `log:` lines, the error if there was one, and the variables as
-  they were when the run ended (secrets masked). `ManualScriptHooks` collects them through
-  `RunnerHooks::log` and `RunnerHooks::finished`, so they survive a failed or cancelled run.
+- **Log** appears after a manual run and brings the Log tab forward (see Tabs below). `ManualScriptHooks` collects the
+  lines and the final variables through `RunnerHooks::log` and `RunnerHooks::finished`, so they survive a failed or
+  cancelled run.
 - **Saving** a script reports the number of problems and the first one in the console status line (red when
   any is an error). The save is never blocked.
 - The **script help** text was rewritten to describe S1 to S3.
@@ -90,3 +90,18 @@ How it works: the runner is on another thread, so `ManualScriptHooks` sends a `S
 channel) to the console, which shows it in `script_prompts.rs`. Dialogs are answered one at a time, in order. If the
 window disappears or the dialog is dropped without an answer, the hook fails and the run ends with an error.
 `ManualScriptHooks` created without a prompt channel keeps refusing both operations.
+
+## Tabs
+
+The console and the log are tabs of the bottom area of the dock (`DockPlacement::Bottom`) instead of a fixed
+strip at the bottom of the window:
+
+- **Console** holds the editor and all its buttons (Send, Check, Run, Save, Load, Help). The area is resized with the
+  mouse as far as the window allows (the old limit was 400 px) and the tabs can be moved like any other tab.
+- **Log** shows what every manual run wrote, newest run first: a header with the script and the session, its `log:`
+  lines, the error if there was one and the variables at the end (secrets masked). The text can be selected and
+  copied; typing in it has no effect. *Copy all* and *Clear* are in its toolbar and it keeps about 200,000
+  characters. The Log button of the console brings this tab forward.
+- The toggle button and Ctrl+Alt+K show or hide the whole bottom area. The state and the height are saved. If a
+  layout change leaves the tabs out of the dock (for instance when one was dragged into the center and the center
+  was rebuilt), they are put back in the bottom area.

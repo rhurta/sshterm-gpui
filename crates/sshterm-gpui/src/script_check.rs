@@ -163,6 +163,9 @@ pub fn event_line(event: &SimEvent) -> String {
         SimEvent::SendRaw(text) => format!("send_raw: {text}"),
         SimEvent::Expect(pattern) => format!("expect: {pattern}"),
         SimEvent::Sleep(duration) => format!("sleep: {}ms", duration.as_millis()),
+        SimEvent::Width(Some(columns)) => format!("width: {columns}"),
+        SimEvent::Width(None) => "width: default".to_string(),
+
         SimEvent::Confirm(prompt) => format!("confirm: {prompt}"),
         SimEvent::Secret(name) => format!("secret: {name}"),
         SimEvent::Log(text) => format!("log: {text}"),
@@ -260,50 +263,6 @@ pub fn open_check_dialog(
         }
         dialog
             .title(i18n::tr("console.check.title"))
-            .bg(theme::opaque_surface(cx.theme().popover))
-            .width(px(640.))
-            .h(height)
-            .centered()
-            .footer(
-                DialogFooter::new().child(
-                    DialogClose::new()
-                        .trigger(|button| button.small().label(i18n::tr("console.help.close"))),
-                ),
-            )
-            .child(content)
-    });
-}
-
-/// Dialog with the `log:` lines of the last manual run.
-pub fn open_run_log_dialog(window: &mut Window, cx: &mut App, log: RunLog) {
-    window.open_dialog(cx, move |dialog, window, cx| {
-        let (_, height) = theme::dialog_size(window.viewport_size());
-        let colors = cx.theme().clone();
-        let mut content = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
-        for text in &log.lines {
-            content = content.child(line(text.clone(), colors.foreground));
-        }
-        if let Some(error) = &log.error {
-            content = content.child(line(
-                i18n::tr_with("console.run_log.failed", "message", error),
-                colors.danger,
-            ));
-        }
-        if !log.variables.is_empty() {
-            content = content.child(section(
-                i18n::tr("console.check.variables"),
-                colors.muted_foreground,
-            ));
-            for (name, value) in &log.variables {
-                content = content.child(line(format!("{name} = {value}"), colors.foreground));
-            }
-        }
-        dialog
-            .title(i18n::tr_with(
-                "console.run_log.title",
-                "name",
-                format!("{} → {}", log.script_name, log.target_name),
-            ))
             .bg(theme::opaque_surface(cx.theme().popover))
             .width(px(640.))
             .h(height)

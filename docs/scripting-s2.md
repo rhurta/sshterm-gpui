@@ -57,6 +57,17 @@ and drops everything up to it, which also discards leftovers of earlier steps. I
 the text is left as is. A `send:` whose template contains a secret is not remembered, so a line that equals the
 secret is never removed.
 
+## The terminal width
+
+Programs and network devices often format their output by the width of the terminal (`ls` in columns, `ps`,
+`show` commands that wrap long lines), so the lines of a capture would depend on the size of the window.
+
+- `width: N` (20 to 2000) pins the remote terminal to N columns until the run ends; `width: default` gives it
+  back earlier. Put it before the first `capture:`. The change is sent in the same queue as the script's input,
+  so it takes effect before the next command, and it is undone when the run ends, fails or is cancelled.
+- The echoed command is found ignoring whitespace and may span several lines, so a long command that the terminal
+  wrapped (or padded, as readline does at the margin) no longer leaves lines in the capture.
+
 ## Functions
 
 Calls use a closed set, are checked when the script is parsed (name, argument count and regex literals) and

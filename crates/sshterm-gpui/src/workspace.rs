@@ -18,7 +18,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Placement, Sizable as _, Size, Theme, TitleBar, WindowExt, h_flex,
-    h_resizable, resizable_panel, v_flex, v_resizable,
+    h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -55,6 +55,7 @@ use crate::i18n;
 use crate::lock_screen::{LockScreen, LockScreenEvent};
 use crate::pane_nav;
 use crate::properties_panel::PropertiesPanel;
+use crate::script_log::ScriptLogPanel;
 use crate::settings_dialog;
 use crate::sftp_panel::SftpPanel;
 use crate::terminal_panel::{EmptyPanel, TerminalPanel};
@@ -187,6 +188,8 @@ pub struct Workspace {
     properties: Option<Entity<PropertiesPanel>>,
     dock: Option<Entity<DockArea>>,
     console: Option<Entity<ConsolePanel>>,
+    /// The Log tab next to the console, in the bottom dock.
+    script_log: Option<Entity<ScriptLogPanel>>,
     command_palette: Option<CommandPalette>,
     palette_recent_ids: Vec<String>,
     palette_connection_ids: Vec<String>,
@@ -603,6 +606,7 @@ impl Workspace {
             properties: None,
             dock: None,
             console: None,
+            script_log: None,
             command_palette: None,
             palette_recent_ids: Vec::new(),
             palette_connection_ids: Vec::new(),
@@ -1148,11 +1152,60 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Puts the console and the log back in the bottom area when a layout change
+    /// left them out (for instance after one of them was dragged into the center
+    /// and the center was then rebuilt).
+    fn ensure_script_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(dock), Some(console), Some(log)) = (&self.dock, &self.console, &self.script_log)
+        else {
+            return;
+        };
+        let height = px(f32::from(self.config.command_console.height));
+        let (console, log) = (console.clone(), log.clone());
+        dock.update(cx, |dock, cx| {
+            if dock.panel(PanelId::from(console.entity_id())).is_none() {
+                dock.add_panel_view(
+                    panel_handle(console.clone()),
+                    DockPlacement::Bottom,
+                    Some(height),
+                    window,
+                    cx,
+                );
+            }
+            if dock.panel(PanelId::from(log.entity_id())).is_none() {
+                dock.add_panel_view(panel_handle(log), DockPlacement::Bottom, None, window, cx);
+            }
+        });
+    }
+
+    /// Opens the bottom area if needed and shows the Log tab.
+    pub fn show_script_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_script_panels(window, cx);
+        let (Some(dock), Some(log)) = (&self.dock, &self.script_log) else {
+            return;
+        };
+        let id = PanelId::from(log.entity_id());
+        dock.update(cx, |dock, cx| {
+            if !dock.is_dock_open(DockPlacement::Bottom) {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            dock.select_panel(id, window, cx);
+        });
+        cx.notify();
+    }
+
     fn toggle_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.is_some() {
             return;
         }
-        let visible = !self.config.command_console.visible;
+        self.ensure_script_panels(window, cx);
+        let Some(dock) = self.dock.clone() else {
+            return;
+        };
+        dock.update(cx, |dock, cx| {
+            dock.toggle_dock(DockPlacement::Bottom, window, cx);
+        });
+        let visible = dock.read(cx).is_dock_open(DockPlacement::Bottom);
         self.config.command_console.visible = visible;
         self.save_config();
         if visible {
@@ -1872,10 +1925,28 @@ impl Workspace {
                 cx,
             );
         });
-        self._subscriptions.push(
-            cx.subscribe(&dock, |ws, _, event: &DockEvent, cx| match event {
+        self._subscriptions.push(cx.subscribe(
+            &dock,
+            |ws, dock, event: &DockEvent, cx| match event {
                 DockEvent::LayoutChanged => {
                     ws.welcome_visibility_pending = true;
+                    // The bottom area can be collapsed and resized with the mouse;
+                    // keep the saved state in step with it.
+                    let (open, size) = {
+                        let area = dock.read(cx);
+                        (
+                            area.is_dock_open(DockPlacement::Bottom),
+                            area.dock_size(DockPlacement::Bottom),
+                        )
+                    };
+                    if ws.config.command_console.visible != open {
+                        ws.config.command_console.visible = open;
+                        ws.save_config();
+                    }
+                    if let Some(size) = size {
+                        let height = size.as_f32().round().clamp(110., 4000.) as u16;
+                        ws.persist_console_height(height, cx);
+                    }
                     cx.notify();
                 }
                 DockEvent::DragDrop { item, target } => {
@@ -1886,8 +1957,8 @@ impl Workspace {
                         }
                     }
                 }
-            }),
-        );
+            },
+        ));
         let sessions = Arc::clone(&self.sessions);
         let confirm_multi = self.config.terminal.confirm_multi_terminal_send;
         let scripts = Arc::clone(&self.scripts);
@@ -1902,10 +1973,39 @@ impl Workspace {
                 confirm_multi,
             )
         });
+        // The console and the log are tabs of the dock's bottom area: resizable,
+        // as large as the window allows, and movable like any other tab.
+        let script_log = cx.new(|cx| ScriptLogPanel::new(window, cx));
+        console.update(cx, |console, _| {
+            console.set_log_panel(script_log.downgrade())
+        });
+        let console_height = px(f32::from(self.config.command_console.height));
+        dock.update(cx, |dock, cx| {
+            dock.add_panel_view(
+                panel_handle(console.clone()),
+                DockPlacement::Bottom,
+                Some(console_height),
+                window,
+                cx,
+            );
+            dock.add_panel_view(
+                panel_handle(script_log.clone()),
+                DockPlacement::Bottom,
+                None,
+                window,
+                cx,
+            );
+            dock.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+            dock.select_panel(PanelId::from(console.entity_id()), window, cx);
+            if !self.config.command_console.visible {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+        });
         self.tree = Some(tree);
         self.properties = Some(properties);
         self.dock = Some(dock);
         self.console = Some(console);
+        self.script_log = Some(script_log);
         self.empty_panel = Some(empty);
     }
 
@@ -2650,6 +2750,7 @@ impl Workspace {
                     cx,
                 );
             });
+            self.ensure_script_panels(window, cx);
         }
     }
 
@@ -2714,6 +2815,7 @@ impl Workspace {
             }
         };
         dock.update(cx, |dock, cx| dock.set_center(layout, window, cx));
+        self.ensure_script_panels(window, cx);
         // Groups activate their first tab on a deferred pass; re-assert the
         // intended active pane after it so the console target follows.
         let workspace = cx.entity().downgrade();
@@ -3407,7 +3509,6 @@ impl Render for Workspace {
         let tree_visible = self.config.workspace_panels.tree_visible;
         let properties_visible = self.config.workspace_panels.properties_visible;
         let console_visible = self.config.command_console.visible;
-        let console_height = self.config.command_console.height as f32;
         let toggle_workspace = cx.entity().downgrade();
         let properties_workspace = cx.entity().downgrade();
         let console_workspace = cx.entity().downgrade();
@@ -3591,39 +3692,7 @@ impl Render for Workspace {
             )
             .child(settings_button);
 
-        let right: AnyElement = if let (Some(dock), Some(console)) = (&self.dock, &self.console) {
-            let persist_workspace = cx.entity().downgrade();
-            v_resizable("sshterm-right-column")
-                .child(
-                    resizable_panel().child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .child(dock.clone())
-                            .child(layout_bounds_canvas("dock-panel")),
-                    ),
-                )
-                .child(
-                    resizable_panel()
-                        // Fixed-size slot: without flex_none the column can
-                        // over-commit and let the dock slide under the console,
-                        // clipping the terminal's last rows.
-                        .flex_none()
-                        .size(px(console_height))
-                        .size_range(px(console.read(cx).min_height())..px(400.))
-                        .visible(console_visible)
-                        .child(console.clone()),
-                )
-                .on_resize(move |state, _, cx| {
-                    let Some(size) = state.read(cx).sizes().get(1).copied() else {
-                        return;
-                    };
-                    let height = size.as_f32().round().clamp(110., 400.) as u16;
-                    let _ = persist_workspace
-                        .update(cx, |ws, cx| ws.persist_console_height(height, cx));
-                })
-                .into_any_element()
-        } else if let Some(dock) = &self.dock {
+        let right: AnyElement = if let Some(dock) = &self.dock {
             div()
                 .relative()
                 .size_full()

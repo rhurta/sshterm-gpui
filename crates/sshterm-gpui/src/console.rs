@@ -14,14 +14,16 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::carousel::{Carousel, CarouselContent, CarouselItem, CarouselState};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, WindowExt, h_flex, v_flex};
 use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyBinding, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div, px, relative,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, ParentElement as _,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    WeakEntity, Window, div, px, relative,
 };
 use sshterm_core::runner::{self, RunReport};
 use sshterm_core::script_store::{self, ScriptsState};
@@ -31,6 +33,7 @@ use sshterm_core::vault::{TreeNode, VaultData};
 
 use crate::i18n;
 use crate::script_check::{self, RunLog};
+use crate::script_log::ScriptLogPanel;
 use crate::scripts_dialog;
 use crate::theme;
 use crate::workspace::Workspace;
@@ -637,6 +640,8 @@ pub struct ConsolePanel {
     pending_load: Option<ScriptDetail>,
     /// `log:` lines and outcome of the last manual run, shown by the Log button.
     last_run: Option<RunLog>,
+    /// The Log tab, where every finished run is written.
+    log_panel: Option<WeakEntity<ScriptLogPanel>>,
     /// Problems found live in the draft, shown under the editor.
     diagnostics: Vec<runner::Diagnostic>,
     /// Inputs declared by the loaded script's metadata.
@@ -701,6 +706,7 @@ impl ConsolePanel {
             pending: None,
             pending_load: None,
             last_run: None,
+            log_panel: None,
             diagnostics: Vec::new(),
             loaded_variables: Vec::new(),
             favorites,
@@ -730,15 +736,6 @@ impl ConsolePanel {
 
     pub fn set_confirm_multi(&mut self, confirm: bool) {
         self.confirm_multi = confirm;
-    }
-
-    pub fn min_height(&self) -> f32 {
-        110. + if self.favorites.is_empty() {
-            0.
-        } else {
-            FAVORITES_HEIGHT
-        } + if self.pending.is_some() { 36. } else { 0. }
-            + if self.pending_load.is_some() { 36. } else { 0. }
     }
 
     fn refresh_layout(&self, cx: &mut Context<Self>) {
@@ -1195,10 +1192,15 @@ impl ConsolePanel {
         Some(strip.into_any_element())
     }
 
+    /// Brings the Log tab forward.
     fn open_run_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(log) = self.last_run.clone() {
-            script_check::open_run_log_dialog(window, cx, log);
-        }
+        let _ = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.show_script_log(window, cx));
+    }
+
+    pub fn set_log_panel(&mut self, log: WeakEntity<ScriptLogPanel>) {
+        self.log_panel = Some(log);
     }
 
     /// Run the loaded, saved PD5 script against the single resolved target.
@@ -1319,13 +1321,18 @@ impl ConsolePanel {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
-                    this.last_run = Some(RunLog {
+                    let run_log = RunLog {
                         script_name: script_name.clone(),
                         target_name: target_name.clone(),
                         lines: info.logs,
                         variables: info.variables,
                         error: result.as_ref().err().cloned(),
-                    });
+                    };
+                    if let Some(log) = this.log_panel.as_ref().and_then(WeakEntity::upgrade) {
+                        let entry = run_log.clone();
+                        log.update(cx, |log, cx| log.push_run(&entry, cx));
+                    }
+                    this.last_run = Some(run_log);
                 }
                 cx.notify();
             });
@@ -1380,6 +1387,38 @@ fn open_help_dialog(window: &mut Window, cx: &mut App) {
                     ),
             )
     });
+}
+
+impl EventEmitter<PanelEvent> for ConsolePanel {}
+
+impl Focusable for ConsolePanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.read(cx).focus_handle(cx)
+    }
+}
+
+impl BasePanel for ConsolePanel {
+    fn panel_name(&self) -> &'static str {
+        "Console"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        true
+    }
+}
+
+impl Panel for ConsolePanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some(i18n::tr("console.tab").into())
+    }
+
+    fn title_bar(&self, _: &App) -> bool {
+        false
+    }
 }
 
 impl Render for ConsolePanel {

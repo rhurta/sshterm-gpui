@@ -35,6 +35,11 @@ pub struct SessionIo {
     notice_rx: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<WriteNotice>>>,
     output: SessionOutputTap,
     remote_session: bool,
+    /// Size the terminal view asked for last, and the width a script pinned
+    /// with `width:`. The remote side gets the view's size with the pinned
+    /// number of columns while one is set.
+    view_size: Mutex<Option<WindowSize>>,
+    pinned_columns: Mutex<Option<u16>>,
 }
 
 /// What the input writer tells the user about the health of the connection.
@@ -328,6 +333,42 @@ impl SessionIo {
             notice_rx: Mutex::new(Some(notice_rx)),
             output: SessionOutputTap::new(),
             remote_session,
+            view_size: Mutex::new(None),
+            pinned_columns: Mutex::new(None),
+        }
+    }
+
+    /// The size to send to the remote side for the view's `size`.
+    fn effective_size(&self, size: WindowSize) -> WindowSize {
+        match *self
+            .pinned_columns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            Some(columns) => WindowSize {
+                num_cols: columns,
+                ..size
+            },
+            None => size,
+        }
+    }
+
+    /// Pins the remote terminal to `columns` (or gives it back with `None`).
+    /// The change travels in the same queue as typed input, so it takes effect
+    /// before whatever a script sends next.
+    pub fn pin_width(&self, columns: Option<u16>) {
+        *self
+            .pinned_columns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = columns;
+        let view = *self
+            .view_size
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(size) = view {
+            let _ = self
+                .write_tx
+                .send(SessionOutput::Resize(self.effective_size(size)));
         }
     }
 
@@ -416,7 +457,13 @@ impl TerminalIo for SessionIo {
     }
 
     fn resize(&self, size: WindowSize) {
-        let _ = self.write_tx.send(SessionOutput::Resize(size));
+        *self
+            .view_size
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(size);
+        let _ = self
+            .write_tx
+            .send(SessionOutput::Resize(self.effective_size(size)));
     }
 
     fn is_remote_session(&self) -> bool {
@@ -1155,6 +1202,10 @@ trait PostLoginWriter: Send + Sync {
         &'a self,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Pins the remote terminal width for a script (`width:`); the default
+    /// writer has no terminal to resize.
+    fn set_width(&self, _columns: Option<u16>) {}
 }
 
 struct SessionIoWriter {
@@ -1167,6 +1218,10 @@ impl PostLoginWriter for SessionIoWriter {
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move { self.io.write_ordered(bytes).await })
+    }
+
+    fn set_width(&self, columns: Option<u16>) {
+        self.io.pin_width(columns);
     }
 }
 
@@ -1239,6 +1294,20 @@ impl runner::Session for PostLoginSession {
                     None => "session closed while waiting for expect".into(),
                 })),
             }
+        })
+    }
+
+    fn set_width<'life0, 'async_trait>(
+        &'life0 mut self,
+        columns: Option<u16>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.writer.set_width(columns);
+            Ok(())
         })
     }
 
