@@ -70,6 +70,11 @@ impl Session for SimSession {
             .unwrap_or(Ok(ExpectOutcome::timed_out()))
     }
 
+    async fn set_width(&mut self, columns: Option<u16>) -> Result<(), RunnerError> {
+        self.events.push(format!("width:{columns:?}"));
+        Ok(())
+    }
+
     async fn sleep(&mut self, duration: Duration) -> Result<(), RunnerError> {
         self.events.push(format!("sleep:{duration:?}"));
         Ok(())
@@ -3081,4 +3086,132 @@ fn simulation_seeds_the_metadata_inputs_of_called_scripts() {
     // Without the library the call cannot be resolved.
     let result = simulate_source_with_library("run: child", &[], &HashMap::new());
     assert!(result.error.unwrap().contains("unknown script"));
+}
+
+// ---------------------------------------------------------------------------
+// Capture independent of the terminal width
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_echo_of_a_long_command_is_removed_even_when_the_terminal_wrapped_it() {
+    let command = "show running-config | include a very long command tail";
+    for before in [
+        // Wrapped by the remote terminal.
+        "show running-config | include a very\r\n long command tail\r\nline one\r\nhost",
+        // Readline pads the margin with a blank and a carriage return.
+        "show running-config | include a very lo \rng command tail\r\nline one\r\nhost",
+        // Leftovers of an earlier step before the echo.
+        " \r\nshow running-config | include\r\n a very long command tail\r\nline one\r\nhost",
+    ] {
+        let mut session = SimSession::with_outcomes([outcome(before, "#")]);
+        let mut variables = Variables::default();
+        run_with(
+            &format!("prompt: /[#] *$/\ncapture: out = {command}"),
+            &mut session,
+            &mut variables,
+        )
+        .unwrap();
+        assert_eq!(variables.get_text("out"), Some("line one"), "{before:?}");
+    }
+}
+
+#[test]
+fn output_that_merely_resembles_the_command_is_not_taken_for_its_echo() {
+    // No echo at all: the first lines are real output and stay.
+    let mut session = SimSession::with_outcomes([outcome("alpha\r\nbeta\r\ngamma\r\nhost", "#")]);
+    let mut variables = Variables::default();
+    run_with(
+        "prompt: /[#] *$/\ncapture: out = ls",
+        &mut session,
+        &mut variables,
+    )
+    .unwrap();
+    assert_eq!(variables.get_text("out"), Some("alpha\nbeta\ngamma"));
+}
+
+#[test]
+fn parses_width() {
+    assert_eq!(
+        parse("width: 500\nwidth: default\nwidth: 20\nwidth: 2000")
+            .unwrap()
+            .steps,
+        vec![
+            Step::Width(Some(500)),
+            Step::Width(None),
+            Step::Width(Some(20)),
+            Step::Width(Some(2000)),
+        ]
+    );
+    for source in [
+        "width:",
+        "width: 19",
+        "width: 2001",
+        "width: wide",
+        "width: -5",
+        "width: 99999",
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(
+            error.0.starts_with("line 1:") && error.0.contains("width needs"),
+            "{source} -> {error}"
+        );
+    }
+    assert!(looks_like_script("width: 300"));
+    assert_eq!(kinds("width: 300")[1], ("300", TokenKind::Number));
+}
+
+#[test]
+fn width_is_restored_when_the_run_ends_however_it_ends() {
+    let (result, events, _) = run_logged("width: 300\nsend: x", &mut Variables::default());
+    result.unwrap();
+    assert_eq!(events, ["width:Some(300)", "send:x", "width:None"]);
+
+    let (result, events, _) = run_logged("width: 300\nfail: no", &mut Variables::default());
+    assert!(result.is_err());
+    assert_eq!(events, ["width:Some(300)", "width:None"]);
+
+    // Given back early, it is not restored again.
+    let (result, events, _) = run_logged(
+        "width: 300\nwidth: default\nsend: x",
+        &mut Variables::default(),
+    );
+    result.unwrap();
+    assert_eq!(events, ["width:Some(300)", "width:None", "send:x"]);
+
+    // A run that never pins the width never touches it.
+    let (result, events, _) = run_logged("send: x", &mut Variables::default());
+    result.unwrap();
+    assert_eq!(events, ["send:x"]);
+
+    let script = parse("width: 300\nsend: x").unwrap();
+    let mut session = SimSession::with_expect_results([]);
+    let hooks = SimHooks::new(None);
+    let mut variables = Variables::default();
+    let cancelled = AtomicBool::new(true);
+    futures_block(run(
+        &script,
+        &mut session,
+        &hooks,
+        &mut variables,
+        &cancelled,
+    ))
+    .unwrap();
+    assert_eq!(
+        session.events,
+        Vec::<String>::new(),
+        "cancelled before the first step"
+    );
+}
+
+#[test]
+fn simulation_reports_width() {
+    let result = simulation("width: 500\nsend: ls\nwidth: default");
+    assert_eq!(
+        result.events,
+        vec![
+            SimEvent::Width(Some(500)),
+            SimEvent::Send("ls".into()),
+            SimEvent::Width(None),
+        ]
+    );
 }

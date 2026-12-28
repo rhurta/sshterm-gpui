@@ -264,6 +264,20 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
                     }
                     Step::Run(arg.into())
                 }
+                "width" => Step::Width(match arg {
+                    "default" => None,
+                    columns => Some(
+                        columns
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|columns| (MIN_WIDTH..=MAX_WIDTH).contains(columns))
+                            .ok_or_else(|| {
+                                line_error(&format!(
+                                    "width needs a number of columns from {MIN_WIDTH} to {MAX_WIDTH}, or default"
+                                ))
+                            })?,
+                    ),
+                }),
                 "set" | "default" | "append" => {
                     let (name, expr) = parse_assignment(arg).map_err(|m| line_error(&m))?;
                     match op {
@@ -332,11 +346,15 @@ pub fn parse(source: &str) -> Result<Script, RunnerError> {
 
 const MAX_BLOCK_DEPTH: usize = 8;
 
+/// Columns `width:` accepts.
+const MIN_WIDTH: u16 = 20;
+const MAX_WIDTH: u16 = 2000;
+
 /// Every operation a script line can start with.
 pub(super) const OPERATIONS: &[&str] = &[
     "send", "send_raw", "expect", "sleep", "confirm", "secret", "run", "param", "default", "set",
-    "unset", "append", "prompt", "capture", "if", "elif", "else", "end", "foreach", "break",
-    "continue", "return", "exit", "fail", "log",
+    "unset", "append", "prompt", "capture", "width", "if", "elif", "else", "end", "foreach",
+    "break", "continue", "return", "exit", "fail", "log",
 ];
 
 /// Operations that open, continue, close or leave a block.

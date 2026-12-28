@@ -33,16 +33,32 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
-/// Drops everything up to and including the echoed command line, looking only
-/// at the first lines (anything before it is leftover output of earlier steps).
+/// Drops everything up to and including the echoed command, starting the search
+/// in one of the first lines (anything before it is leftover output of earlier
+/// steps). The echo of a long command can be broken over several lines by the
+/// remote terminal and padded with blanks, so the comparison ignores whitespace
+/// and may span as many lines as the command needs.
 fn strip_echo(text: String, last_sent: Option<&str>) -> String {
-    let Some(sent) = last_sent.map(str::trim).filter(|sent| !sent.is_empty()) else {
+    let Some(sent) = last_sent else {
         return text;
     };
-    let mut offset = 0;
-    for line in text.split_inclusive('\n').take(3) {
-        offset += line.len();
-        if line.trim() == sent {
+    let wanted: String = sent.chars().filter(|c| !c.is_whitespace()).collect();
+    if wanted.is_empty() {
+        return text;
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for start in 0..lines.len().min(3) {
+        let mut seen = String::new();
+        let mut end = start;
+        for line in &lines[start..] {
+            seen.extend(line.chars().filter(|c| !c.is_whitespace()));
+            end += 1;
+            if seen.len() >= wanted.len() {
+                break;
+            }
+        }
+        if seen == wanted {
+            let offset: usize = lines[..end].iter().map(|line| line.len()).sum();
             return text[offset..].to_string();
         }
     }
@@ -194,7 +210,21 @@ pub async fn execute<S: Session + Send, H: RunnerHooks>(
     hooks: &H,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<RunReport, RunnerError> {
-    let result = execute_steps(script, scripts, variables, session, hooks, cancelled).await;
+    let mut width_pinned = false;
+    let result = execute_steps(
+        script,
+        scripts,
+        variables,
+        session,
+        hooks,
+        cancelled,
+        &mut width_pinned,
+    )
+    .await;
+    if width_pinned {
+        // Give the terminal back its own width, however the run ended.
+        let _ = session.set_width(None).await;
+    }
     hooks.finished(&variables.snapshot()).await;
     result
 }
@@ -206,6 +236,7 @@ async fn execute_steps<S: Session + Send, H: RunnerHooks>(
     session: &mut S,
     hooks: &H,
     cancelled: &std::sync::atomic::AtomicBool,
+    width_pinned: &mut bool,
 ) -> Result<RunReport, RunnerError> {
     let mut report = RunReport::default();
     use std::sync::atomic::Ordering;
@@ -281,6 +312,10 @@ async fn execute_steps<S: Session + Send, H: RunnerHooks>(
                     return Err(RunnerError("expect timed out".into()));
                 }
                 record_outcome(variables, &outcome, capture, last_sent.as_deref())?;
+            }
+            Step::Width(columns) => {
+                session.set_width(*columns).await?;
+                *width_pinned = columns.is_some();
             }
             Step::Prompt {
                 pattern,

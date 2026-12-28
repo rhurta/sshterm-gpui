@@ -93,7 +93,7 @@ fn highlight_line(line: &str, base: usize, out: &mut Vec<Span>) {
             templates(&arg[name_end..], arg_start + name_end, out);
         }
         "run" => push(out, arg_start, arg_start + arg.len(), TokenKind::String),
-        "sleep" => push(out, arg_start, arg_start + arg.len(), TokenKind::Number),
+        "sleep" | "width" => push(out, arg_start, arg_start + arg.len(), TokenKind::Number),
         "expect" | "prompt" => pattern_and_options(arg, arg_start, out),
         "capture" => match arg.split_once('=') {
             Some((name, command)) => {

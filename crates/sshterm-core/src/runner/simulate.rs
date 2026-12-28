@@ -33,6 +33,8 @@ pub enum SimEvent {
     /// The pattern, written as in a script (`/regex/` or `'literal'`).
     Expect(String),
     Sleep(Duration),
+    /// `width:`; `None` gives the terminal its own width back.
+    Width(Option<u16>),
     Confirm(String),
     Secret(String),
     Log(String),
@@ -93,6 +95,11 @@ impl Session for DrySession {
 
     async fn sleep(&mut self, duration: Duration) -> Result<(), RunnerError> {
         record(&self.events, SimEvent::Sleep(duration));
+        Ok(())
+    }
+
+    async fn set_width(&mut self, columns: Option<u16>) -> Result<(), RunnerError> {
+        record(&self.events, SimEvent::Width(columns));
         Ok(())
     }
 }

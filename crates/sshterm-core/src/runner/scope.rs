@@ -58,6 +58,7 @@ fn scope_steps(steps: &[Step], rename: &dyn Fn(&str) -> Option<String>) -> Vec<S
                 command: template(command),
             },
             Step::Sleep(duration) => Step::Sleep(*duration),
+            Step::Width(columns) => Step::Width(*columns),
             Step::Confirm(prompt) => Step::Confirm(template(prompt)),
             Step::Secret { name, prompt } => Step::Secret {
                 name: name.clone(),

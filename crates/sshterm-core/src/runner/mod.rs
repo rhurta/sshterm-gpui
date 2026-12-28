@@ -101,6 +101,9 @@ pub enum Step {
         command: String,
     },
     Sleep(Duration),
+    /// `width: N` pins the remote terminal to N columns until the run ends or
+    /// `width: default` gives it back.
+    Width(Option<u16>),
     Confirm(String),
     Secret {
         name: String,
@@ -185,6 +188,12 @@ pub trait Session {
         settle: Duration,
     ) -> Result<ExpectOutcome, RunnerError>;
     async fn sleep(&mut self, duration: Duration) -> Result<(), RunnerError>;
+    /// Sets the width of the remote terminal, or gives it back with `None`.
+    /// Programs and devices that format their output by width then produce the
+    /// same lines whatever the size of the window. The default does nothing.
+    async fn set_width(&mut self, _columns: Option<u16>) -> Result<(), RunnerError> {
+        Ok(())
+    }
     async fn expect_cancellable(
         &mut self,
         pattern: &ExpectPattern,
